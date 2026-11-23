@@ -1,0 +1,42 @@
+=== op tests (Valight on) vs CPU
+MUL_MAT q4_K:  117/117 tests passed Valight: on for Vulkan0 
+MUL_MAT_ID q4_K:  114/114 tests passed Valight: on for Vulkan0 
+MUL_MAT q6_K:  63/63 tests passed Valight: on for Vulkan0 
+MUL_MAT_ID q6_K:  5/5 tests passed Valight: on for Vulkan0 
+MUL_MAT iq3_s:  56/56 tests passed Valight: on for Vulkan0 
+MUL_MAT_ID iq3_s:  23/23 tests passed Valight: on for Vulkan0 
+=== A/B Qwen3-8B Q4_K_M
+########## stock
+=== perplexity, 40 chunks x 512 (prompt path)
+3.28.955.649 I Final estimate: PPL = 9.3570 +/- 0.28596
+=== perplexity, 4 chunks x 512, batch 1 (chat path)
+1.27.853.359 I Final estimate: PPL = 8.9926 +/- 0.89424
+=== llama-bench pp512 / tg128
+| qwen3 8B Q4_K - Medium         |   4.86 GiB |     8.19 B | Vulkan     |  99 |           pp512 |        179.38 ± 0.78 |
+| qwen3 8B Q4_K - Medium         |   4.86 GiB |     8.19 B | Vulkan     |  99 |           tg128 |         27.27 ± 0.05 |
+=== batched-bench: 128-token prompts, 128 new tokens, 1-16 chats at once
+|    PP |     TG |    B |   N_KV |   T_PP s | S_PP t/s |   T_TG s | S_TG t/s |      T s |    S t/s |
+|-------|--------|------|--------|----------|----------|----------|----------|----------|----------|
+|   128 |    128 |    1 |    256 |    0.755 |   169.54 |    4.855 |    26.37 |    5.610 |    45.63 |
+|   128 |    128 |    2 |    512 |    1.498 |   170.87 |    6.674 |    38.36 |    8.172 |    62.65 |
+|   128 |    128 |    4 |   1024 |    2.834 |   180.66 |   10.774 |    47.52 |   13.608 |    75.25 |
+|   128 |    128 |    8 |   2048 |    5.648 |   181.30 |   21.321 |    48.03 |   26.969 |    75.94 |
+|   128 |    128 |   16 |   4096 |   11.240 |   182.21 |   44.292 |    46.24 |   55.532 |    73.76 |
+########## valight
+=== perplexity, 40 chunks x 512 (prompt path)
+2.17.755.631 I Final estimate: PPL = 9.3611 +/- 0.28603
+=== perplexity, 4 chunks x 512, batch 1 (chat path)
+1.16.381.471 I Final estimate: PPL = 8.9926 +/- 0.89424
+=== llama-bench pp512 / tg128
+| qwen3 8B Q4_K - Medium         |   4.86 GiB |     8.19 B | Vulkan     |  99 |           pp512 |        232.48 ± 0.12 |
+| qwen3 8B Q4_K - Medium         |   4.86 GiB |     8.19 B | Vulkan     |  99 |           tg128 |         32.99 ± 0.08 |
+=== batched-bench: 128-token prompts, 128 new tokens, 1-16 chats at once
+|    PP |     TG |    B |   N_KV |   T_PP s | S_PP t/s |   T_TG s | S_TG t/s |      T s |    S t/s |
+|-------|--------|------|--------|----------|----------|----------|----------|----------|----------|
+|   128 |    128 |    1 |    256 |    0.610 |   209.91 |    4.055 |    31.56 |    4.665 |    54.88 |
+|   128 |    128 |    2 |    512 |    1.128 |   227.01 |    4.620 |    55.41 |    5.748 |    89.08 |
+|   128 |    128 |    4 |   1024 |    2.176 |   235.27 |    6.275 |    81.59 |    8.451 |   121.17 |
+|   128 |    128 |    8 |   2048 |    4.342 |   235.82 |   10.508 |    97.45 |   14.851 |   137.91 |
+|   128 |    128 |   16 |   4096 |    8.651 |   236.75 |   18.809 |   108.88 |   27.460 |   149.16 |
+AB_DONE
+GPU_TEST_DONE

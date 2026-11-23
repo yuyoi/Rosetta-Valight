@@ -29,6 +29,29 @@ batched-bench, 128-token prompts and 128 new tokens per chat:
 
 Stock flattens out at ~48 t/s from 4 chats up; Valight keeps climbing. With `GGML_VK_VALIGHT_NO_INT8=1` (f32 GEMM instead of int8), perplexity is identical on both paths and prompts are +14 % instead of +30 %.
 
+**Update after the release** (2-wave int8 GEMM from 64 tokens, chunked int8; `docs/w2_test_2026-11-23.log`). Same card, same model:
+
+| | Stock | Release | **Now** |
+|---|---|---|---|
+| Perplexity, 40 chunks / batch 1 | 9.3570 / 8.9926 | 9.3611 / 8.9926 | **9.3573** / 8.9926 |
+| pp512 | 179.4 t/s | 232.5 t/s | **245.4 t/s** (+37 %) |
+| tg128 | 27.27 t/s | 33.01 t/s | 32.90 t/s |
+| Prompt speed in batched-bench (4 / 16 chats) | 178 / 183 t/s | 233 / 237 t/s | **246 / 251 t/s** |
+| Generation, 8 / 16 chats | 48.1 / 46.2 t/s | 97.2 / 108.8 t/s | 97.1 / 108.7 t/s |
+
+A first version used 2 waves for every batch size: prompts the same, but 8 and 16 chats dropped to 80 / 97 t/s. That's why 2 waves only starts at 64 tokens.
+
+## Flux.1-schnell in stable-diffusion.cpp, one card
+
+stable-diffusion.cpp commit `532d2c1` (2026-11-15) with the same patch (`apply_valight.py` on the stable-diffusion.cpp folder). `flux1-schnell` q4_K gguf, t5xxl Q8_0, 1024 × 1024, 4 steps, cfg 1. `sd-server` kept running so the model stays loaded; the diffusion model on one RX 470, the text encoder and VAE on a second card. Times per image after the first, same prompts and seeds:
+
+| | Stock | **Valight** | Change |
+|---|---|---|---|
+| Sampling (4 steps) | 127.6 s | **101.7 s** | 1.25x |
+| Whole image | 136.7 s | **111 s** | 1.23x |
+
+Images keep the same composition and content; int8 inputs change fine detail (PSNR 24-30 dB against stock). With `GGML_VK_VALIGHT_NO_INT8=1` the images are near-identical to stock (47-53 dB), at the slower f32 GEMM's speed. Only q4_K weights get the speed-up so far: q8_0 and f16 models (most SDXL files) run at stock speed. One card alone also works (text encoder streamed from disk), but at 1024 px the VAE pushes the diffusion model out of VRAM every image.
+
 ## Qwen3.6-35B-A3B MoE Q4_K, split over 4 cards (`-ngl 99`, `-t 1`)
 
 | | Stock | Valight | Change |
@@ -79,7 +102,7 @@ Not measured side by side; RTX 3060 figures are typical public llama.cpp CUDA nu
 | Qwen3-8B, one card | Chat | Prompts | Memory bandwidth |
 |---|---|---|---|
 | RX 470, stock llama.cpp | 27 t/s | 180 t/s | ~269 GB/s (mining VBIOS) |
-| **RX 470, Valight** | **33 t/s** (Q4_K_M), **36-38 t/s** (IQ3_S) | 232 t/s | |
+| **RX 470, Valight** | **33 t/s** (Q4_K_M), **36-38 t/s** (IQ3_S) | 245 t/s | |
 | RTX 3060 12 GB | ~50-55 t/s | ~1,500+ t/s | 360 GB/s |
 
 Chat is bandwidth-bound, so the RX 470's ceiling is about 75 % of a 3060; Valight's IQ3_S gets to about 70 %. Prompts are compute-bound, and the 3060's tensor cores win by 6-8x.

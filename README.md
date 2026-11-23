@@ -15,10 +15,10 @@ Valight fills that gap: one RX 470 gets to about **70 % of an RTX 3060's chat sp
 | Qwen3-8B Q4_K_M | Stock llama.cpp | **Valight** | Change |
 |---|---|---|---|
 | Chat (tg128) | 27.3 t/s | **33.0 t/s** | +21 % |
-| Prompt (pp512) | 179 t/s | **232 t/s** | +30 % |
+| Prompt (pp512) | 179 t/s | **245 t/s** | +37 % |
 | 8 chats at once (generation) | 48 t/s | **97 t/s** | 2.0x |
 | 16 chats at once | 46 t/s | **109 t/s** | 2.4x |
-| Perplexity, chat path / prompt path | 8.9926 / 9.3570 | 8.9926 / 9.3611 | identical / +0.04 % (int8 prompts) |
+| Perplexity, chat path / prompt path | 8.9926 / 9.3570 | 8.9926 / 9.3573 | identical / +0.003 % (int8 prompts) |
 
 | Qwen3.6-35B-A3B MoE Q4_K, split over 4 cards | Stock | **Valight** | Change |
 |---|---|---|---|
@@ -35,7 +35,11 @@ Valight fills that gap: one RX 470 gets to about **70 % of an RTX 3060's chat sp
 
 (That IQ3_S file was requantized from Q4_K_M without an importance matrix, hence the high perplexity. Use an imatrix IQ3 file, which scores about the same as Q4_K_M; the kernels don't care.)
 
-Smaller MoE (OLMoE-1B-7B, one card): prompts +21 %, chat +8 %, 16 chats at once 2.2x. Full tables, caveats and the 3060 comparison: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+Smaller MoE (OLMoE-1B-7B, one card): prompts +21 %, chat +8 %, 16 chats at once 2.2x.
+
+**Images too:** the same patch works in stable-diffusion.cpp. Flux.1-schnell (q4_K) at 1024 × 1024 with the model kept loaded: **111 s per image vs 137 s stock** (1.23x) on one RX 470, same composition and content.
+
+Full tables, caveats and the 3060 comparison: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 **Where it does not help:** prompt reading is still about 6-8x slower than an RTX 3060 (Polaris has no tensor cores and no fp16 maths), and 8 GB per card limits single-card models to about 8B. Bigger models split across cards the usual llama.cpp way.
 
@@ -45,7 +49,7 @@ Smaller MoE (OLMoE-1B-7B, one card): prompts +21 %, chat +8 %, 16 chats at once 
 |---|---|---|
 | `mv_q4k_rpl`, `mv_q6k_rpl` | 1-8 token matvec, one row per lane, weights reordered once at load | 1.3-1.5x stock at 1 token, ~2x at 4 |
 | `mm3_q4k_rpl`, `mm3_q6k_rpl` | GEMM for prompts, 2 rows per lane, input tile in LDS | +17 % / +19 % at 512 tokens |
-| `mmq_q4k` + `quant_x` | int8 GEMM: two 8-bit tokens per full-rate 24-bit multiply-add | 1.47x stock at 512 tokens |
+| `mmq_q4k` + `quant_x` | int8 GEMM: two 8-bit tokens per full-rate 24-bit multiply-add (2 waves from 64 tokens, chunked for huge batches) | 1.47x stock at 512 tokens |
 | MoE variants (`MUL_MAT_ID`) | the same kernels per expert, work split across workgroups | prompts +21 % |
 | `mv_iq3s_rpl` | IQ3_S matvec with a 32 KB "ghost table" in LDS | 1.72x stock IQ3_S, faster than q4_K |
 
@@ -81,7 +85,20 @@ Switches (environment variables):
 | `GGML_VK_VALIGHT_NO_IQ3` | unset | `1` = IQ3_S stays stock |
 | `GGML_VK_VALIGHT_MM_MIN` / `_INT8_MIN` | 48 / 8 | token count where the GEMM / int8 path takes over |
 
-Supported weights: q4_K, q6_K, IQ3_S (2D, rows divisible by 64). Everything else, and the token embedding, runs stock. On first use each eligible weight is reordered in place on the GPU into Valight's layout; that takes a few seconds once per load.
+Supported weights: q4_K, q6_K, IQ3_S (2D, rows divisible by 64). Everything else, and the token embedding, runs stock. On first use each eligible weight is reordered in place on the GPU into Valight's layout; that takes a few seconds once per load. Weights that are overwritten, reloaded or streamed later (stable-diffusion.cpp offloading) are noticed through hooks on every buffer write and reordered again.
+
+### stable-diffusion.cpp
+
+The same script patches stable-diffusion.cpp's copy of ggml (tested at commit `532d2c1`, 2026-11-15):
+
+```bash
+cd stable-diffusion.cpp
+python3 /path/to/Rosetta-Valight/llama_patch/apply_valight.py . /path/to/Rosetta-Valight/llama_patch/valight_block.cpp
+cmake -B build -DSD_VULKAN=ON && cmake --build build -j
+GGML_VK_VALIGHT=/path/to/Rosetta-Valight/kernels ./build/bin/sd-server --diffusion-model flux1-schnell-q4_k.gguf ...
+```
+
+Keep the model loaded (`sd-server`, not one `sd-cli` run per image), otherwise loading and reordering eat the gain.
 
 ### Test it yourself
 
@@ -89,7 +106,7 @@ Supported weights: q4_K, q6_K, IQ3_S (2D, rows divisible by 64). Everything else
 
 ## Tips for mining cards
 
-- Mining cards often ship with a memory overclock in their VBIOS (2100 MHz on ours, about 269 GB/s). That's good for chat speed. Run a VRAM test anyway: one of our six cards had errors at stock 2100 MHz and runs clean at 2000.
+- Mining cards often ship with a memory overclock in their VBIOS (2100 MHz on ours, about 269 GB/s). That's good for chat speed. Run a VRAM test anyway: one of our six cards had memory errors at 2100 MHz, passed short tests at 2000 but hung after ~25 min of LLM load there, and runs clean at 1750.
 - The CPU barely matters once the model is on the card, but a 2-core Celeron does cost ~15 % chat speed when it's busy with something else.
 - Several llama-servers on a host with little RAM: use `--cache-ram 0` and `-t 1`.
 

@@ -26,7 +26,7 @@ struct valight_dev {
     vk_pipeline id_q4k, id_q6k, mmid_q4k, mmid_q6k;   // MoE: per-pair matvec / grouped GEMM
     bool moe = false;
     std::vector<uint32_t> spv_quant, spv_mmq_q4k;
-    vk_pipeline quant, mmq_q4k;     // int8 GEMM: tokens -> 8-bit pairs, then 2 multiply-adds per v_mad_u32_u24
+    vk_pipeline quant, mmq_q4k, mmq_q4k_w2;   // int8 GEMM (4 / 2 waves): tokens -> 8-bit pairs, 2 multiply-adds per v_mad_u32_u24
     vk_buffer qscratch;             // quantized tokens (packed pairs + per-block scales)
     bool mmq = false;
     uint32_t mmq_min = 8;           // tokens from which q4_K matmuls go int8 (GGML_VK_VALIGHT_INT8_MIN)
@@ -34,7 +34,6 @@ struct valight_dev {
     vk_pipeline iq3s[8], repack_iq3s;   // IQ3_S ("smaller bore"): ghost-table matvec, tokens in chunks of 8
     bool iq3 = false;
     vk_buffer tmp;
-    std::set<std::pair<uint64_t, uint64_t>> repacked;
     size_t n_repacked = 0;
     size_t bytes_repacked = 0;
 };
@@ -42,6 +41,87 @@ struct valight_dev {
 static std::mutex valight_mutex;
 static std::map<const vk_device_struct *, valight_dev> valight_devs;
 static bool valight_iq3_on = false;   // IQ3_S kernels found (same .spv dir for every device)
+
+// Which weights are reordered: VkBuffer -> {offset -> bytes}. Every write into a Vulkan buffer clears the marks it
+// overlaps (a reloaded weight is raw again and simply gets reordered again), a device copy of a reordered tensor marks
+// the copy, and freeing or clearing a buffer drops all of its marks (freed device buffers can be cached and handed out
+// again). Without this, programs that stream or reload weights (stable-diffusion.cpp's offload / prefetch) would get
+// raw weights read as reordered ones.
+static std::map<uint64_t, std::map<uint64_t, uint64_t>> valight_marks;
+
+static uint64_t valight_vkb(ggml_backend_buffer_t buf) {
+    if (buf == nullptr || !ggml_backend_buffer_is_vk(buf)) {
+        return 0;
+    }
+    const vk_buffer & b = ((ggml_backend_vk_buffer_context *) buf->context)->dev_buffer;
+    return b ? (uint64_t) (VkBuffer) b->buffer : 0;
+}
+
+static uint64_t valight_toff(const ggml_tensor * t) {
+    return vk_tensor_offset(t) + t->view_offs;
+}
+
+// caller holds valight_mutex
+static bool valight_marked(uint64_t b, uint64_t off) {
+    auto it = valight_marks.find(b);
+    return it != valight_marks.end() && it->second.count(off) > 0;
+}
+
+static void valight_unmark(uint64_t b, uint64_t off, uint64_t len) {
+    if (b == 0 || len == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(valight_mutex);
+    auto it = valight_marks.find(b);
+    if (it == valight_marks.end()) {
+        return;
+    }
+    for (auto i = it->second.begin(); i != it->second.end();) {
+        if (i->first < off + len && i->first + i->second > off) {
+            i = it->second.erase(i);
+        } else {
+            ++i;
+        }
+    }
+}
+
+static void valight_unmark_buffer(ggml_backend_buffer_t buf) {
+    const uint64_t b = valight_vkb(buf);
+    if (b != 0) {
+        std::lock_guard<std::mutex> lock(valight_mutex);
+        valight_marks.erase(b);
+    }
+}
+
+// hooks, called from ggml-vulkan's buffer functions (see apply_valight.py)
+static void valight_on_write(ggml_backend_buffer_t buf, const ggml_tensor * t, size_t off, size_t len) {
+    if (t != nullptr) {
+        valight_unmark(valight_vkb(buf), valight_toff(t) + off, len);
+    }
+}
+
+static void valight_on_copy(const ggml_tensor * src, const ggml_tensor * dst) {
+    if (src == nullptr || dst == nullptr) {
+        return;
+    }
+    const uint64_t d = valight_vkb(dst->buffer);
+    if (d == 0) {
+        return;
+    }
+    const uint64_t s = valight_vkb(src->buffer);
+    const uint64_t doff = valight_toff(dst), len = ggml_nbytes(src);
+    valight_unmark(d, doff, len);
+    if (s != 0) {
+        std::lock_guard<std::mutex> lock(valight_mutex);
+        auto it = valight_marks.find(s);
+        if (it != valight_marks.end()) {
+            auto j = it->second.find(valight_toff(src));
+            if (j != it->second.end() && j->second == len) {
+                valight_marks[d][doff] = len;   // the copy holds reordered data too
+            }
+        }
+    }
+}
 
 static bool valight_read_spv(const std::string & path, std::vector<uint32_t> & out) {
     std::ifstream f(path, std::ios::binary | std::ios::ate);
@@ -105,6 +185,7 @@ static valight_dev * valight_get(ggml_backend_vk_context * ctx) {
                     valight_read_spv(d + "/valight_quant.spv", J.spv_quant) && valight_read_spv(d + "/valight_mmq_q4k.spv", J.spv_mmq_q4k)) {
                     valight_make_pipe(ctx->device, J.quant, "valight_quant", J.spv_quant, 3, sizeof(valight_quant_push), {});
                     valight_make_pipe(ctx->device, J.mmq_q4k, "valight_mmq_q4k", J.spv_mmq_q4k, 4, sizeof(valight_push), { 1, 8, 4, 256 });
+                    valight_make_pipe(ctx->device, J.mmq_q4k_w2, "valight_mmq_q4k_w2", J.spv_mmq_q4k, 4, sizeof(valight_push), { 1, 8, 2, 128 });
                     J.qscratch = ggml_vk_create_buffer_device(ctx->device, (size_t) 32 << 20);
                     J.mmq = true;
                     const char * imin = getenv("GGML_VK_VALIGHT_INT8_MIN");
@@ -194,7 +275,7 @@ static void valight_reorder(ggml_backend_vk_context * ctx, vk_context & subctx, 
     }
     ggml_vk_sync_buffers(ctx, subctx);
     std::lock_guard<std::mutex> lock(valight_mutex);
-    J->repacked.insert(key);
+    valight_marks[key.first][key.second] = ggml_nbytes(src0);
     J->n_repacked++;
     J->bytes_repacked += ggml_nbytes(src0);
     if (J->n_repacked == 1 || J->n_repacked % 64 == 0) {
@@ -215,7 +296,7 @@ static bool valight_try_mul_mat(ggml_backend_vk_context * ctx, vk_context & subc
     bool done;
     {
         std::lock_guard<std::mutex> lock(valight_mutex);
-        done = J->repacked.count(key) > 0;
+        done = valight_marked(key.first, key.second);
     }
     if (!valight_call_ok(src1, dst) || ctx->num_additional_fused_ops != 0) {
         if (done) {
@@ -243,21 +324,33 @@ static bool valight_try_mul_mat(ggml_backend_vk_context * ctx, vk_context & subc
         return true;
     }
     if (!q6 && J->mmq && n >= J->mmq_min) {
-        // int8 GEMM: quantize the tokens into the scratch buffer (packed pairs + per-block scales), then the kernel
-        const uint32_t npairs = ((n + 7) / 8) * 4;                // whole 8-token tiles, the padding written as zeros
-        const size_t xp_bytes = (size_t) npairs * k * 4;
-        const size_t xs_off = (xp_bytes + 255) & ~(size_t) 255;
-        const size_t xs_bytes = (size_t) n * (k / 32) * 8;
-        if (xs_off + xs_bytes <= J->qscratch->size) {
-            const valight_quant_push qp = { k, n, (uint32_t) (src1->nb[1] / 4), npairs, 0 };
-            vk_subbuffer dXP{ J->qscratch, 0, xp_bytes };
-            vk_subbuffer dXS{ J->qscratch, xs_off, xs_bytes };
-            ggml_vk_sync_buffers(ctx, subctx);                     // the previous int8 matmul may still read the scratch
-            ggml_pipeline_request_descriptor_sets(ctx, J->quant, 1);
-            ggml_vk_dispatch_pipeline(ctx, subctx, J->quant, { dB, dXP, dXS }, qp, { (npairs * (k / 32) + 63) / 64, 1, 1 });
-            ggml_vk_sync_buffers(ctx, subctx);
-            ggml_pipeline_request_descriptor_sets(ctx, J->mmq_q4k, 1);
-            ggml_vk_dispatch_pipeline(ctx, subctx, J->mmq_q4k, { dA, dXP, dXS, dD }, pc, { (m + 63) / 64, (n + 7) / 8, 1 });
+        // int8 GEMM: quantize the tokens into the scratch buffer (packed pairs + per-block scales), then the kernel.
+        // Tokens go in chunks that fit the scratch (image models: 4608 tokens x k 12288 would need ~113 MB), and the
+        // kernel splits k over 2 waves up to k = 8192 (Flux-shape sweep: 2-11 % faster), 4 waves above.
+        const size_t per_tok = (size_t) k * 2 + (size_t) (k / 32) * 8;    // packed pairs + (dx, sum) per token
+        const uint32_t cmax = (uint32_t) std::min<size_t>(((n + 7) / 8) * 8, (J->qscratch->size - 512) / per_tok) & ~7u;
+        if (cmax >= 8) {
+            // 2 waves: +2-6 % for prompts / images (n >= 64), but -11..-18 % for 8-16 chats decoding at once
+            vk_pipeline & mp = (k <= 8192 && n >= 64 && J->mmq_q4k_w2) ? J->mmq_q4k_w2 : J->mmq_q4k;
+            for (uint32_t c0 = 0; c0 < n; c0 += cmax) {
+                const uint32_t cn = std::min(cmax, n - c0);
+                const uint32_t npairs = ((cn + 7) / 8) * 4;           // whole 8-token tiles, the padding written as zeros
+                const size_t xp_bytes = (size_t) npairs * k * 4;
+                const size_t xs_off = (xp_bytes + 255) & ~(size_t) 255;
+                const size_t xs_bytes = (size_t) cn * (k / 32) * 8;
+                const valight_quant_push qp = { k, cn, (uint32_t) (src1->nb[1] / 4), npairs, 0 };
+                const valight_push pcc = { m, k, pc.xstride, pc.ystride, cn };
+                vk_subbuffer dBc{ dB.buffer, dB.offset + (size_t) c0 * src1->nb[1], (size_t) cn * src1->nb[1] };
+                vk_subbuffer dDc{ dD.buffer, dD.offset + (size_t) c0 * dst->nb[1], (size_t) cn * dst->nb[1] };
+                vk_subbuffer dXP{ J->qscratch, 0, xp_bytes };
+                vk_subbuffer dXS{ J->qscratch, xs_off, xs_bytes };
+                ggml_vk_sync_buffers(ctx, subctx);                     // the previous int8 matmul may still read the scratch
+                ggml_pipeline_request_descriptor_sets(ctx, J->quant, 1);
+                ggml_vk_dispatch_pipeline(ctx, subctx, J->quant, { dBc, dXP, dXS }, qp, { (npairs * (k / 32) + 63) / 64, 1, 1 });
+                ggml_vk_sync_buffers(ctx, subctx);
+                ggml_pipeline_request_descriptor_sets(ctx, mp, 1);
+                ggml_vk_dispatch_pipeline(ctx, subctx, mp, { dA, dXP, dXS, dDc }, pcc, { (m + 63) / 64, (cn + 7) / 8, 1 });
+            }
             return true;
         }
     }
@@ -327,7 +420,7 @@ static bool valight_try_mul_mat_id(ggml_backend_vk_context * ctx, vk_context & s
     bool done;
     {
         std::lock_guard<std::mutex> lock(valight_mutex);
-        done = J->repacked.count(key) > 0;
+        done = valight_marked(key.first, key.second);
     }
     if (!valight_call_ok_id(src1, ids, dst) || ctx->num_additional_fused_ops != 0) {
         if (done) {

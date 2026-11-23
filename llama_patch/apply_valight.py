@@ -46,5 +46,33 @@ gc = "ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->contex
 assert s.count(gc) == 1, ("gc anchor", s.count(gc))
 s = s.replace(gc, "ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;\n    valight_get(ctx);\n\n    ctx->device->diag_cgraph = nullptr;")
 
+# 5. weight bookkeeping: every write / copy / clear / free of a Vulkan buffer updates Valight's "already reordered"
+#    marks, so weights that get reloaded or streamed (stable-diffusion.cpp) are reordered again instead of misread.
+#    Each hook goes first in the function's body; functions this llama.cpp version doesn't have are skipped.
+import re
+WN = "(n_copies ? stride_tensor * (n_copies - 1) : 0) + size"
+hooks = [
+    ("ggml_backend_vk_buffer_free_buffer", "valight_unmark_buffer(buffer);"),
+    ("ggml_backend_vk_buffer_clear", "valight_unmark_buffer(buffer);"),
+    ("ggml_backend_vk_buffer_memset_tensor", "valight_on_write(buffer, tensor, offset, size);"),
+    ("ggml_backend_vk_buffer_set_tensor", "valight_on_write(buffer, tensor, offset, size);"),
+    ("ggml_backend_vk_buffer_set_tensor_2d", "valight_on_write(buffer, tensor, offset, " + WN + ");"),
+    ("ggml_backend_vk_buffer_set_tensor_n",
+     "for (size_t vi = 0; vi < n_tensors; vi++) { valight_on_write(tensors[vi]->buffer, tensors[vi], offsets[vi], sizes[vi]); }"),
+    ("ggml_backend_vk_buffer_cpy_tensor", "valight_on_copy(src, dst);"),
+    ("ggml_backend_vk_buffer_cpy_tensor_n", "for (size_t vi = 0; vi < n_tensors; vi++) { valight_on_copy(srcs[vi], dsts[vi]); }"),
+    ("ggml_backend_vk_set_tensor_async", "valight_on_write(tensor->buffer, tensor, offset, size);"),
+    ("ggml_backend_vk_set_tensor_2d_async", "valight_on_write(tensor->buffer, tensor, offset, " + WN + ");"),
+    ("ggml_backend_vk_cpy_tensor_async", "valight_on_copy(src, dst);"),
+]
+for name, code in hooks:
+    defs = [m for m in re.finditer(r"\b" + name + r"\s*\(([^;{}]*)\)\s*\{", s)]
+    if len(defs) != 1:
+        print("  hook skipped (%d definitions): %s" % (len(defs), name))
+        continue
+    m = defs[0]
+    s = s[:m.end()] + "\n    " + code + "   // Valight" + s[m.end():]
+    print("  hook:", name)
+
 open(path, "w", encoding="utf-8", newline="\n").write(s)
 print("patched", path)

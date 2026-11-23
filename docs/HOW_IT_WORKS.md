@@ -39,6 +39,12 @@ Polaris has no int8 dot product, but it has a full-rate 24-bit multiply-add. Put
 - ACO only emits `v_mad_u32_u24` when both operands are provably below 2^24; an unbounded load becomes a quarter-rate `v_mul_lo_u32`. The inputs go through the scalar unit, where the bounding mask is free.
 - Tokens are quantized per 32 values on the GPU (`quant_x.comp`); low and high nibbles run in separate passes to keep scalar registers from spilling.
 - Result: the q4_K op at 512 tokens is 1.47x stock, perplexity moves by +0.04 % (8-bit inputs).
+- Two workgroup sizes: 4 waves for small batches, 2 waves from 64 tokens up. 2 waves is 2-11 % faster on big batches (prompts, image models) but 11-18 % slower when 8-16 chats decode at once, so the hook picks by token count.
+- The quantized tokens live in a 32 MB scratch buffer. Image models send thousands of tokens through wide layers (a 1024 px Flux image is 4,608 tokens × 12,288 inputs), so the hook runs the GEMM in chunks of tokens that fit, instead of falling back to the f32 path.
+
+## 3b. Weights that change after load
+
+llama.cpp loads weights once, but stable-diffusion.cpp can stream them in and out of VRAM, and freed buffers get reused for other tensors. A reordered weight that gets overwritten (or a fresh weight landing where an old one sat) would be read in the wrong layout. So Valight keeps a map of which byte ranges it has reordered, per Vulkan buffer, and the patch hooks every function that writes, copies, clears or frees a Vulkan buffer (11 of them): any write over a marked range drops the mark, and the weight is reordered again on next use. Device-to-device copies of a whole reordered weight carry the mark over.
 
 ## 4. MoE (`MUL_MAT_ID`)
 

@@ -11,6 +11,7 @@
 //   -i N                 timed dispatches per run (default 200)
 //   -g file.gguf tensor  real weights from a GGUF instead of random ones
 //   -t q4_K|q6_K         weight type (default q4_K); q6_K needs -v 2 with mv_q6k_rpl.spv
+// env VALIGHT_NOREF=1     skip the CPU reference (timing sweeps of already-validated kernels): result TIMED
 // One line per config: time per call, GB/s of weights, error vs CPU (NMSE), PASS/FAIL.
 #define _GNU_SOURCE
 #include <vulkan/vulkan.h>
@@ -266,7 +267,8 @@ int main(int argc, char **argv) {
         }
     }
     double *Yref = calloc((size_t)nmax * M, sizeof(double));
-    {
+    const int noref = getenv("VALIGHT_NOREF") != NULL;   // timing sweeps: skip the CPU reference
+    if (!noref) {
         ggml_to_float_t deq = ggml_get_type_traits(qt)->to_float;
         float *row = malloc((size_t)K * sizeof(float));
         for (uint32_t r = 0; r < M; r++) {
@@ -327,6 +329,7 @@ int main(int argc, char **argv) {
     Buf bA = buf_new(gbytes, 0), bX = buf_new((size_t)nmax * K * 4, 0), bS = buf_new((size_t)nmax * nj * 4 * (var == 8 ? 2 : 1), 0),
         bY = buf_new((size_t)nmax * M * 4, 0);
     size_t stsz = gbytes; if ((size_t)nmax * K * 4 > stsz) stsz = (size_t)nmax * K * 4;
+    if ((size_t)nmax * M * 4 > stsz) stsz = (size_t)nmax * M * 4;   // the results come back through it too (M > K shapes)
     Buf st = buf_new(stsz, 1);
     memcpy(st.map, GA, gbytes); cb_begin(); copy(&st, &bA, gbytes); cb_submit_wait();
     if (var == 8) {   // packed int8 pairs into binding 1, (dx, sum xq) into binding 2
@@ -404,7 +407,7 @@ int main(int argc, char **argv) {
         double se = 0, sr = 0;
         for (size_t i = 0; i < (size_t)n * M; i++) { double d = Y[i] - Yref[i]; se += d * d; sr += Yref[i] * Yref[i]; }
         double nmse = se / (sr > 0 ? sr : 1);
-        int ok = nmse < 1e-9 && isfinite(nmse);
+        int ok = noref || (nmse < 1e-9 && isfinite(nmse));
         fails += !ok;
 
         // multiplex tests: Valight_WAIT_FILE = a start line, so two processes start timing at the same moment
@@ -438,7 +441,7 @@ int main(int argc, char **argv) {
             if (txs < best_xs) best_xs = txs;
         }
         printf("%-3u %-3u %-3u | %10.1f %8.1f %9.1f | %10.2f | %9.2e %9s\n", R, L, n, best_mv, abytes / best_mv / 1e3,
-               best_mv / n, best_xs, nmse, ok ? "PASS" : "FAIL");
+               best_mv / n, best_xs, noref ? 0.0 : nmse, noref ? "TIMED" : ok ? "PASS" : "FAIL");
         fflush(stdout);
         vkDestroyPipeline(dev, pmv, NULL);
     }

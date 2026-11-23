@@ -1,0 +1,82 @@
+# Valight update test, 2026-11-23: 2-wave int8 GEMM + chunked int8
+# One RX 470 8 GB (2100 MHz memory), Qwen3-8B Q4_K_M, llama.cpp 374d90a, wikitext-2 test set.
+# stock = new build with GGML_VK_VALIGHT unset; prev = the release build; new = 2 waves for every batch size (first try).
+# Part 1: first try.
+
+start 11:53:00
+  vulkan lib: build/bin/libggml-vulkan.so.1
+########## stock (build/bin)
+=== ppl 40x512 (prompt path)
+3.12.379.492 I Final estimate: PPL = 9.3570 +/- 0.28596
+=== ppl 4x512 batch 1 (chat path)
+1.28.809.575 I Final estimate: PPL = 8.9926 +/- 0.89424
+=== llama-bench pp512 / tg128
+| qwen3 8B Q4_K - Medium         |   4.86 GiB |     8.19 B | Vulkan     |  99 |           pp512 |        179.43 ± 0.02 |
+| qwen3 8B Q4_K - Medium         |   4.86 GiB |     8.19 B | Vulkan     |  99 |           tg128 |         27.27 ± 0.05 |
+=== batched-bench 128+128, 1-16 chats
+|    PP |     TG |    B |   N_KV |   T_PP s | S_PP t/s |   T_TG s | S_TG t/s |      T s |    S t/s |
+|-------|--------|------|--------|----------|----------|----------|----------|----------|----------|
+|   128 |    128 |    1 |    256 |    0.756 |   169.37 |    4.860 |    26.34 |    5.616 |    45.58 |
+|   128 |    128 |    4 |   1024 |    2.871 |   178.37 |   10.777 |    47.51 |   13.647 |    75.03 |
+|   128 |    128 |    8 |   2048 |    5.638 |   181.62 |   21.278 |    48.13 |   26.916 |    76.09 |
+|   128 |    128 |   16 |   4096 |   11.217 |   182.57 |   44.321 |    46.21 |   55.539 |    73.75 |
+ring timeouts bus07 so far: 0
+  vulkan lib: release_build/bin/libggml-vulkan.so.1
+########## prev (release_build/bin)
+=== ppl 40x512 (prompt path)
+2.18.328.525 I Final estimate: PPL = 9.3611 +/- 0.28603
+=== ppl 4x512 batch 1 (chat path)
+1.18.525.744 I Final estimate: PPL = 8.9926 +/- 0.89424
+=== llama-bench pp512 / tg128
+| qwen3 8B Q4_K - Medium         |   4.86 GiB |     8.19 B | Vulkan     |  99 |           pp512 |        232.41 ± 0.16 |
+| qwen3 8B Q4_K - Medium         |   4.86 GiB |     8.19 B | Vulkan     |  99 |           tg128 |         32.93 ± 0.06 |
+=== batched-bench 128+128, 1-16 chats
+|    PP |     TG |    B |   N_KV |   T_PP s | S_PP t/s |   T_TG s | S_TG t/s |      T s |    S t/s |
+|-------|--------|------|--------|----------|----------|----------|----------|----------|----------|
+|   128 |    128 |    1 |    256 |    0.608 |   210.51 |    4.071 |    31.44 |    4.679 |    54.71 |
+|   128 |    128 |    4 |   1024 |    2.214 |   231.23 |    6.291 |    81.39 |    8.505 |   120.40 |
+|   128 |    128 |    8 |   2048 |    4.345 |   235.69 |   10.548 |    97.08 |   14.893 |   137.52 |
+|   128 |    128 |   16 |   4096 |    8.642 |   236.97 |   18.830 |   108.76 |   27.472 |   149.09 |
+ring timeouts bus07 so far: 0
+  vulkan lib: build/bin/libggml-vulkan.so.1
+########## new (build/bin)
+=== ppl 40x512 (prompt path)
+2.17.180.057 I Final estimate: PPL = 9.3573 +/- 0.28594
+=== ppl 4x512 batch 1 (chat path)
+1.22.696.239 I Final estimate: PPL = 8.9926 +/- 0.89424
+=== llama-bench pp512 / tg128
+| qwen3 8B Q4_K - Medium         |   4.86 GiB |     8.19 B | Vulkan     |  99 |           pp512 |       232.88 ± 10.97 |
+| qwen3 8B Q4_K - Medium         |   4.86 GiB |     8.19 B | Vulkan     |  99 |           tg128 |         32.71 ± 0.02 |
+=== batched-bench 128+128, 1-16 chats
+|    PP |     TG |    B |   N_KV |   T_PP s | S_PP t/s |   T_TG s | S_TG t/s |      T s |    S t/s |
+|-------|--------|------|--------|----------|----------|----------|----------|----------|----------|
+|   128 |    128 |    1 |    256 |    0.597 |   214.29 |    4.059 |    31.53 |    4.657 |    54.98 |
+|   128 |    128 |    4 |   1024 |    2.080 |   246.11 |    6.283 |    81.49 |    8.364 |   122.43 |
+|   128 |    128 |    8 |   2048 |    4.100 |   249.77 |   12.792 |    80.05 |   16.892 |   121.24 |
+|   128 |    128 |   16 |   4096 |    8.167 |   250.77 |   21.139 |    96.88 |   29.305 |   139.77 |
+ring timeouts bus07 so far: 0
+AB_DONE 12:11:32
+
+# Part 2: fixed = 2 waves only from 64 tokens up (the version committed), against the release build.
+
+start 12:15:35
+########## fixed  lib: build/bin/libggml-vulkan.so.1
+| qwen3 8B Q4_K - Medium         |   4.86 GiB |     8.19 B | Vulkan     |  99 |           pp512 |        245.44 ± 0.19 |
+| qwen3 8B Q4_K - Medium         |   4.86 GiB |     8.19 B | Vulkan     |  99 |           tg128 |         32.90 ± 0.06 |
+|    PP |     TG |    B |   N_KV |   T_PP s | S_PP t/s |   T_TG s | S_TG t/s |      T s |    S t/s |
+|-------|--------|------|--------|----------|----------|----------|----------|----------|----------|
+|   128 |    128 |    1 |    256 |    0.595 |   215.04 |    4.067 |    31.48 |    4.662 |    54.91 |
+|   128 |    128 |    4 |   1024 |    2.082 |   245.94 |    6.289 |    81.41 |    8.371 |   122.33 |
+|   128 |    128 |    8 |   2048 |    4.100 |   249.78 |   10.543 |    97.13 |   14.642 |   139.87 |
+|   128 |    128 |   16 |   4096 |    8.165 |   250.84 |   18.850 |   108.65 |   27.014 |   151.62 |
+########## prev  lib: release_build/bin/libggml-vulkan.so.1
+| qwen3 8B Q4_K - Medium         |   4.86 GiB |     8.19 B | Vulkan     |  99 |           pp512 |        232.52 ± 0.24 |
+| qwen3 8B Q4_K - Medium         |   4.86 GiB |     8.19 B | Vulkan     |  99 |           tg128 |         33.01 ± 0.04 |
+|    PP |     TG |    B |   N_KV |   T_PP s | S_PP t/s |   T_TG s | S_TG t/s |      T s |    S t/s |
+|-------|--------|------|--------|----------|----------|----------|----------|----------|----------|
+|   128 |    128 |    1 |    256 |    0.608 |   210.39 |    4.049 |    31.62 |    4.657 |    54.97 |
+|   128 |    128 |    4 |   1024 |    2.196 |   233.17 |    6.276 |    81.58 |    8.472 |   120.87 |
+|   128 |    128 |    8 |   2048 |    4.336 |   236.19 |   10.530 |    97.24 |   14.866 |   137.77 |
+|   128 |    128 |   16 |   4096 |    8.641 |   237.01 |   18.822 |   108.81 |   27.463 |   149.15 |
+RECHECK_DONE 12:20:00
+

@@ -56,10 +56,10 @@ Images keep the same composition and content; int8 inputs change fine detail (PS
 
 `sd-server` kept loaded, 768 × 768, everything on one RX 470, seconds per image after the first:
 
-| | Start (original file, stock) | q4_K + Valight | + no VAE tiling | + VAE fix, add/mul, FA tiles | Total |
-|---|---|---|---|---|---|
-| Anima turbo, 16 steps | 87.2 (bf16) | 70.9 | 56.9 | **52.2** | **1.67x** |
-| Juggernaut XL, 20 steps | 82.0 (q8_0) | 72.4 | 67.0 | **59.2** | **1.38x** |
+| | Start (original file, stock) | q4_K + Valight | + no VAE tiling | + VAE fix, add/mul, FA tiles | + attention kernel | Total |
+|---|---|---|---|---|---|---|
+| Anima turbo, 16 steps | 87.2 (bf16) | 70.9 | 56.9 | 52.2 | **48.6** | **1.79x** |
+| Juggernaut XL, 20 steps | 82.0 (q8_0) | 72.4 | 67.0 | 59.2 | **56.9** | **1.44x** |
 
 - **q4_K files**: `sd-cli -M convert --type q4_K`. This lets Valight's int8 path run the transformer layers. Pictures stay clean but are not the same pictures as the original file for a given seed (4-bit shifts the composition).
 - **No `--vae-tiling`** up to ~1 Mpx: tiling cost more than it saved. Decode went 9.2 → 3.6 s (Juggernaut) and 18.3 → 4.3 s (Anima). Peak VRAM at 1024 px was 5.7 GB (Juggernaut) and 4.0-5.1 GB (Anima).
@@ -73,9 +73,20 @@ Images keep the same composition and content; int8 inputs change fine detail (PS
 | linear bias, per-row | 44 GB/s | 111 GB/s |
 
 - **Flash attention tiles** (`GGML_VK_VALIGHT_NO_FA_TILES=1` turns them off): 1.20-1.33x on a synthetic benchmark, but only ~1.06x on real attention data. Real attention is already faster in stock than random data suggests.
+- **Attention kernel** (`fa_rpl`, `GGML_VK_VALIGHT_NO_FA=1` turns it off). Per call inside the models (perf logger, 768 px), against stock with the tiles:
+
+| Attention call | Stock + tiles | Valight | Change |
+|---|---|---|---|
+| Anima self, 2304 tokens, 16 heads x 128 | 24.40 ms | **17.47 ms** | 1.40x |
+| Anima cross, 512 text tokens | 5.45 ms | **4.15 ms** | 1.31x |
+| SDXL 48 px level, 2304 tokens, 20 heads x 64 | 15.23 ms | **9.48 ms** | 1.61x |
+| SDXL 24 px level, 576 tokens, 40 heads x 64 | 2.04 ms | **1.38 ms** | 1.48x |
+| SDXL cross, 77 text tokens | 0.55 / 1.05 ms | **0.30 / 0.59 ms** | 1.8x |
+
+  Whole image, same A/B (second image): Anima 52.3 → 48.6 s, Juggernaut 59.2 → 56.9 s, Flux 512 px 22.7 → 22.0 s. Each op is exact to ~1e-6 relative; the pictures keep composition and content, while fine detail drifts as with any numerical change (Anima 35 dB, Juggernaut 31 dB, Flux 25 dB against the run without it).
 
 **Where an image step goes now** (per-op GPU profile, 768 px):
-- Anima: q4_K matmuls 51 %, attention 28 %.
+- Anima: q4_K matmuls 51 %, attention 28 % (before the attention kernel).
 - Juggernaut: q4_K matmuls 38 %, convolutions 24.5 %, attention 13 %, element-wise ops were 13 % before the add/mul kernel.
 
 **Determinism:** Juggernaut XL is not bit-identical run to run even in stock ggml with Valight off (1 run in 3 differs in fine texture). Anima and Flux are bit-identical run to run.

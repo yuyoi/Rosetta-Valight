@@ -14,6 +14,8 @@ struct valight_repack_push { uint32_t nsb, blk16, np, tail16, nunits; };
 struct valight_id_push { uint32_t m, k, xstride, ystride, n, nused, ne11, bs1, bs2, ds1, ds2, istride, nsplit; };
 struct valight_quant_push { uint32_t k, n, xstride, npairs, pad; };
 struct valight_binop_push { uint32_t n4, mode, op, row4, plane4, C, bN, pad; };
+struct valight_fa_push { uint32_t N, KV, ratio, hk0, qs1, qs2, qoff, H, h0, ooff; float scale; uint32_t KVP; };
+struct valight_kvf_push { uint32_t KV, s1, s2, base, hk0, f32in, KVP, pad; };
 
 struct valight_dev {
     bool tried = false;
@@ -37,6 +39,11 @@ struct valight_dev {
     std::vector<uint32_t> spv_binop;
     vk_pipeline binop;              // fast f32 ADD / MUL (same shape, row bias, per-plane value)
     bool binop_on = false;
+    std::vector<uint32_t> spv_fa, spv_kvf;
+    vk_pipeline fa[2][2], kvf[2];    // flash attention, row per lane ([D = 64, 128][1 / fa_rb row blocks]) + K/V to f32
+    uint32_t fa_rb[2] = { 6, 3 };   // row blocks of 64 per workgroup in the big variant (12 waves)
+    vk_buffer fascratch;            // f32 K and V for a chunk of heads
+    bool fa_on = false;
     vk_buffer tmp;
     size_t n_repacked = 0;
     size_t bytes_repacked = 0;
@@ -210,11 +217,32 @@ static valight_dev * valight_get(ggml_backend_vk_context * ctx) {
                     valight_make_pipe(ctx->device, J.binop, "valight_binop", J.spv_binop, 3, sizeof(valight_binop_push), {});
                     J.binop_on = true;
                 }
+                if (getenv("GGML_VK_VALIGHT_NO_FA") == nullptr &&
+                    valight_read_spv(d + "/valight_fa.spv", J.spv_fa) && valight_read_spv(d + "/valight_kvf.spv", J.spv_kvf)) {
+                    const char * bce = getenv("GGML_VK_VALIGHT_FA_BC");
+                    const uint32_t bc = bce && *bce ? (uint32_t) std::min(32, std::max(1, atoi(bce))) : 8;
+                    const char * rbe = getenv("GGML_VK_VALIGHT_FA_RB");   // row blocks for D = 128 (D = 64 gets twice that)
+                    if (rbe && *rbe) {
+                        J.fa_rb[1] = (uint32_t) std::min(4, std::max(1, atoi(rbe)));
+                        J.fa_rb[0] = 2 * J.fa_rb[1];
+                    }
+                    for (int pi = 0; pi < 2; pi++) {
+                        const uint32_t D = pi ? 128 : 64, nw = D / 32;
+                        valight_make_pipe(ctx->device, J.fa[pi][0], "valight_fa_" + std::to_string(D), J.spv_fa, 4, sizeof(valight_fa_push),
+                                          { 64 * nw, D, bc, 1 });
+                        valight_make_pipe(ctx->device, J.fa[pi][1], "valight_fa_" + std::to_string(D) + "_rb", J.spv_fa, 4,
+                                          sizeof(valight_fa_push), { 64 * nw * J.fa_rb[pi], D, bc, J.fa_rb[pi] });
+                    }
+                    valight_make_pipe(ctx->device, J.kvf[0], "valight_kvf_64", J.spv_kvf, 2, sizeof(valight_kvf_push), { 16 });
+                    valight_make_pipe(ctx->device, J.kvf[1], "valight_kvf_128", J.spv_kvf, 2, sizeof(valight_kvf_push), { 32 });
+                    J.fascratch = ggml_vk_create_buffer_device(ctx->device, (size_t) 32 << 20);
+                    J.fa_on = true;
+                }
                 J.tmp = ggml_vk_create_buffer_device(ctx->device, (size_t) 16 << 20);
                 J.ok = true;
-                GGML_LOG_INFO("Valight: on for %s (q4_K + q6_K matvec%s%s%s%s%s, kernels from %s)\n", ctx->device->name.c_str(),
+                GGML_LOG_INFO("Valight: on for %s (q4_K + q6_K matvec%s%s%s%s%s%s, kernels from %s)\n", ctx->device->name.c_str(),
                               J.mm ? " + GEMM" : "", J.moe ? " + MoE" : "", J.mmq ? " + int8 GEMM" : "", J.iq3 ? " + IQ3_S" : "",
-                              J.binop_on ? " + add/mul" : "", dir);
+                              J.binop_on ? " + add/mul" : "", J.fa_on ? " + attention" : "", dir);
             } else {
                 GGML_LOG_WARN("Valight: GGML_VK_VALIGHT=%s but the .spv files are missing there, staying stock\n", dir);
             }
@@ -328,6 +356,88 @@ static bool valight_try_binop(ggml_backend_vk_context * ctx, vk_context & subctx
     const uint32_t groups = (uint32_t) std::min<int64_t>((n / 4 + 255) / 256, 4096);
     ggml_pipeline_request_descriptor_sets(ctx, J->binop, 1);
     ggml_vk_dispatch_pipeline(ctx, subctx, J->binop, { dA, dB, dD }, pc, { groups, 1, 1 });
+    return true;
+}
+
+// Flash attention for big batches without a mask (image models): fa_rpl.comp, one query row per lane, K/V through the
+// scalar unit. K and V are first copied to f32 in the 32 MB scratch, a chunk of kv heads at a time. Everything else
+// (masks, sinks, softcap, ALiBi, other head sizes, small batches) stays stock.
+static bool valight_try_fa(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * q, const ggml_tensor * k,
+                           const ggml_tensor * v, const ggml_tensor * mask, const ggml_tensor * sinks, ggml_tensor * dst,
+                           const ggml_tensor * affine) {
+    valight_dev * J = valight_get(ctx);   // nullptr when Valight is off
+    if (J == nullptr || !J->fa_on || mask != nullptr || sinks != nullptr || affine != nullptr) {
+        return false;
+    }
+    float scale, max_bias, softcap;
+    memcpy(&scale,    (const float *) dst->op_params + 0, sizeof(float));
+    memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
+    memcpy(&softcap,  (const float *) dst->op_params + 2, sizeof(float));
+    if (max_bias != 0.0f || softcap != 0.0f) {
+        return false;
+    }
+    if (q->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || k->type != v->type ||
+        (k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_F32)) {
+        return false;
+    }
+    const int64_t D = q->ne[0], N = q->ne[1], H = q->ne[2], B = q->ne[3], KV = k->ne[1], HK = k->ne[2];
+    if ((D != 64 && D != 128) || k->ne[0] != D || v->ne[0] != D || v->ne[1] != KV || v->ne[2] != HK || N < 64 || KV < 1 ||
+        HK < 1 || H % HK != 0 || k->ne[3] != B || v->ne[3] != B) {
+        return false;
+    }
+    if (dst->ne[0] != D || dst->ne[1] != H || dst->ne[2] != N || dst->ne[3] != B || !ggml_is_contiguous(dst) ||
+        ggml_nelements(dst) / 4 > (int64_t) UINT32_MAX) {
+        return false;
+    }
+    if (q->nb[0] != 4 || q->nb[1] % 16 != 0 || q->nb[2] % 16 != 0 || q->nb[3] % 16 != 0 || ggml_nbytes(q) / 16 > UINT32_MAX) {
+        return false;
+    }
+    for (const ggml_tensor * t : { k, v }) {
+        if (t->nb[0] != ggml_type_size(t->type) || t->nb[1] % 4 != 0 || t->nb[2] % 4 != 0 || t->nb[3] % 4 != 0 ||
+            ggml_nbytes(t) / 4 > UINT32_MAX) {
+            return false;
+        }
+    }
+    const int64_t KVP = (KV + 31) / 32 * 32;          // keys per head in the scratch, zero rows up to a multiple of 32
+    const size_t head_bytes = (size_t) KVP * D * 4;   // one kv head in f32
+    const size_t half = J->fascratch->size / 2;
+    const uint32_t hc = (uint32_t) std::min<size_t>(half / head_bytes, (size_t) HK);   // kv heads per chunk
+    if (hc == 0) {
+        return false;
+    }
+    vk_subbuffer dQ = ggml_vk_tensor_subbuffer(ctx, q);
+    vk_subbuffer dK = ggml_vk_tensor_subbuffer(ctx, k);
+    vk_subbuffer dV = ggml_vk_tensor_subbuffer(ctx, v);
+    vk_subbuffer dO = ggml_vk_tensor_subbuffer(ctx, dst);
+    const int pi = D == 128 ? 1 : 0;
+    const uint32_t ratio = (uint32_t) (H / HK);
+    // several row blocks per workgroup share each K/V fetch; small batches keep 1 so the last workgroup isn't mostly empty
+    const uint32_t rows_big = 64 * J->fa_rb[pi];
+    const bool big = (int64_t) ((N + rows_big - 1) / rows_big * rows_big - N) * 8 <= N;
+    vk_pipeline & fap = J->fa[pi][big ? 1 : 0];
+    const uint32_t wg_rows = big ? rows_big : 64;
+    for (int64_t b = 0; b < B; b++) {
+        for (uint32_t hk0 = 0; hk0 < (uint32_t) HK; hk0 += hc) {
+            const uint32_t nh = std::min<uint32_t>(hc, (uint32_t) HK - hk0);
+            vk_subbuffer sK{ J->fascratch, 0, nh * head_bytes };
+            vk_subbuffer sV{ J->fascratch, half, nh * head_bytes };
+            ggml_vk_sync_buffers(ctx, subctx);   // an earlier attention may still read the scratch
+            for (int which = 0; which < 2; which++) {
+                const ggml_tensor * t = which ? v : k;
+                const valight_kvf_push kp = { (uint32_t) KV, (uint32_t) (t->nb[1] / 4), (uint32_t) (t->nb[2] / 4),
+                                              (uint32_t) (b * t->nb[3] / 4), hk0, t->type == GGML_TYPE_F32 ? 1u : 0u, (uint32_t) KVP, 0 };
+                const uint32_t gx = (uint32_t) std::min<int64_t>((KVP * D / 4 + 255) / 256, 128);
+                ggml_pipeline_request_descriptor_sets(ctx, J->kvf[pi], 1);
+                ggml_vk_dispatch_pipeline(ctx, subctx, J->kvf[pi], { which ? dV : dK, which ? sV : sK }, kp, { gx, nh, 1 });
+            }
+            ggml_vk_sync_buffers(ctx, subctx);
+            const valight_fa_push fp = { (uint32_t) N, (uint32_t) KV, ratio, hk0, (uint32_t) (q->nb[1] / 16), (uint32_t) (q->nb[2] / 16),
+                                         (uint32_t) (b * q->nb[3] / 16), (uint32_t) H, hk0 * ratio, (uint32_t) (b * N * H * D / 4),
+                                         scale * 1.4426950408889634f, (uint32_t) KVP };
+            ggml_pipeline_request_descriptor_sets(ctx, fap, 1);
+            ggml_vk_dispatch_pipeline(ctx, subctx, fap, { dQ, sK, sV, dO }, fp, { (uint32_t) ((N + wg_rows - 1) / wg_rows), nh * ratio, 1 });
+        }
+    }
     return true;
 }
 

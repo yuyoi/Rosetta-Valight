@@ -41,11 +41,11 @@ Smaller MoE (OLMoE-1B-7B, one card): prompts +21 %, chat +8 %, 16 chats at once 
 
 | Per image | Stock | Valight | Change |
 |---|---|---|---|
-| Anima turbo, 768 px, 16 steps | 87.2 s | **52.2 s** | 1.67x |
-| Juggernaut XL, 768 px, 20 steps | 82.0 s | **59.2 s** | 1.38x |
+| Anima turbo, 768 px, 16 steps | 87.2 s | **48.6 s** | 1.79x |
+| Juggernaut XL, 768 px, 20 steps | 82.0 s | **56.9 s** | 1.44x |
 | Flux.1-schnell, 1024 px, 4 steps | 136.7 s | **111 s** | 1.23x |
 
-(Anima and Juggernaut use q4_K files plus the settings in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).)
+(Anima and Juggernaut use q4_K files plus the settings in [docs/BENCHMARKS.md](docs/BENCHMARKS.md). The Flux row was measured before the attention kernel.)
 
 Full tables, caveats and the 3060 comparison: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
@@ -61,7 +61,8 @@ Full tables, caveats and the 3060 comparison: [docs/BENCHMARKS.md](docs/BENCHMAR
 | MoE variants (`MUL_MAT_ID`) | the same kernels per expert, work split across workgroups | prompts +21 % |
 | `mv_iq3s_rpl` | IQ3_S matvec with a 32 KB "ghost table" in LDS | 1.72x stock IQ3_S, faster than q4_K |
 | `binop` | f32 add / mul for same-shape, bias-row and per-channel layouts, plain vec4 streaming | 1.45-3.2x, exact |
-| FA tiles | flash-attention tile shapes picked for GCN (big batches) | ~1.06x on real attention |
+| `fa_rpl` | flash attention, one query row per lane, K/V through the scalar unit (unmasked: image models) | 1.3-1.8x per attention call |
+| FA tiles | flash-attention tile shapes picked for GCN, for the masked attention that stays stock | ~1.06x on real attention |
 
 How each one works, and the dead ends: [docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md).
 
@@ -70,7 +71,7 @@ How each one works, and the dead ends: [docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.
 You need Linux with Mesa RADV, `glslc` (shaderc) and a llama.cpp checkout. The hook was built and tested against llama.cpp commit `374d90a` (2026-11-20); newer versions may need the anchors in `apply_valight.py` updated.
 
 ```bash
-# 1. patch llama.cpp (adds ~380 lines to ggml-vulkan.cpp, nothing else)
+# 1. patch llama.cpp (adds ~660 lines to ggml-vulkan.cpp, nothing else)
 cd llama.cpp
 git checkout 374d90a
 python3 /path/to/Rosetta-Valight/llama_patch/apply_valight.py . /path/to/Rosetta-Valight/llama_patch/valight_block.cpp
@@ -95,7 +96,8 @@ Switches (environment variables):
 | `GGML_VK_VALIGHT_NO_IQ3` | unset | `1` = IQ3_S stays stock |
 | `GGML_VK_VALIGHT_MM_MIN` / `_INT8_MIN` | 48 / 8 | token count where the GEMM / int8 path takes over |
 | `GGML_VK_VALIGHT_NO_BINOP` | unset | `1` = element-wise add / mul stay stock |
-| `GGML_VK_VALIGHT_NO_FA_TILES` | unset | `1` = flash attention keeps llama.cpp's tile shapes |
+| `GGML_VK_VALIGHT_NO_FA` | unset | `1` = flash attention stays on llama.cpp's shader |
+| `GGML_VK_VALIGHT_NO_FA_TILES` | unset | `1` = that shader keeps llama.cpp's tile shapes |
 
 Supported weights: q4_K, q6_K, IQ3_S (2D, rows divisible by 64). Everything else, and the token embedding, runs stock. On first use each eligible weight is reordered in place on the GPU into Valight's layout; that takes a few seconds once per load. Weights that are overwritten, reloaded or streamed later (stable-diffusion.cpp offloading) are noticed through hooks on every buffer write and reordered again.
 

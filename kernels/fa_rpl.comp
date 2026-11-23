@@ -1,0 +1,129 @@
+#version 450
+// Valight flash attention for big batches ("row per lane"), f32 maths, no mask (image models, long prompts later).
+// GCN plan:
+//  - one QUERY ROW per lane. A row block is 64 rows x NW waves; wave dw owns head dims [32dw, 32dw+32) of Q and O, so
+//    a lane keeps 32 Q values and 32 O accumulators in VGPRs (84 VGPRs at BC = 8: 3 waves per SIMD, which matters
+//    more than anything else here).
+//  - K and V rows are the same for all 64 lanes of a wave, so they come through the scalar unit (SMEM) into SGPRs and
+//    every multiply-add takes them as its scalar operand: no LDS traffic for K/V, no cross-lane shuffles, and the
+//    softmax of a row lives in one lane. K/V are first copied to plain f32 [head][key][D] (kv_f32.comp).
+//  - a workgroup holds RB row blocks (12 waves): the RB waves on the same dims read the same K/V at the same time, so
+//    one fetch feeds RB * 64 rows. A head's K/V (2.4 MB in f32 at 2304 keys) is bigger than the L2, so without this
+//    every 64 rows streamed it from VRAM again and the kernel ran at the memory clock's mercy.
+//  - per tile of BC keys a row block's NW partial scores (32 dims each) meet in LDS (double-buffered, one barrier per
+//    tile). Every wave adds the NW partials in the same order, so all waves agree bit for bit on the softmax.
+//  - softmax in base 2: Q is pre-scaled by scale * log2(e) (push constant), exp2 is the native v_exp_f32.
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint WGS = 768;   // = 64 * NW * RB
+layout(constant_id = 1) const uint D = 128;     // head size: 64 or 128
+layout(constant_id = 2) const uint BC = 8;      // keys per tile (8: 84 VGPRs, 3 waves per SIMD; 16 drops to 2)
+layout(constant_id = 3) const uint RB = 3;      // row blocks of 64 per workgroup
+const uint NW = D / 32u;                        // waves per row block
+const uint DW4 = 8u;                            // vec4s of head dims per wave (32 dims)
+const uint D4 = D / 4u;
+
+layout(std430, binding = 0) restrict readonly buffer BQ { vec4 q4[]; };
+layout(std430, binding = 1) restrict readonly buffer BK { vec4 k4[]; };   // f32 [kv head - hk0][key][D], KVP keys (zero pad)
+layout(std430, binding = 2) restrict readonly buffer BV { vec4 v4[]; };
+layout(std430, binding = 3) restrict writeonly buffer BO { vec4 o4[]; };
+
+layout(push_constant) uniform PC {
+    uint N, KV, ratio, hk0;   // query rows, keys, query heads per kv head, first kv head held in K/V
+    uint qs1, qs2, qoff;      // q: row stride, head stride, batch offset (all in vec4)
+    uint H, h0, ooff;         // query heads in dst, first query head of this dispatch, dst batch offset (vec4)
+    float scale;              // softmax scale * log2(e)
+    uint KVP;                 // keys per head in K/V, padded with zero rows to a multiple of 32 (>= BC)
+} p;
+
+shared float sp[2u * RB * NW * BC * 64u];
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint w    = gl_SubgroupID;
+    const uint rb   = w / NW;       // row block in the workgroup
+    const uint dw   = w % NW;       // dims slice
+    const uint row  = (gl_WorkGroupID.x * RB + rb) * 64u + lane;
+    const uint h    = p.h0 + gl_WorkGroupID.y;
+    const uint kh   = h / p.ratio - p.hk0;
+    const uint qrow = min(row, p.N - 1u);
+
+    vec4 q[DW4];
+    const uint qb = p.qoff + h * p.qs2 + qrow * p.qs1 + dw * DW4;
+    [[unroll]] for (uint i = 0; i < DW4; i++) {
+        q[i] = q4[qb + i] * p.scale;
+    }
+    vec4 o[DW4];
+    [[unroll]] for (uint i = 0; i < DW4; i++) {
+        o[i] = vec4(0.0);
+    }
+    float M = uintBitsToFloat(0xFEFFFFFFu);   // -FLT_MAX / 2, like ggml (no inf - inf)
+    float L = 0.0;
+    const float NEG_INF = uintBitsToFloat(0xFF800000u);
+
+    const uint kvb = kh * p.KVP;
+    const uint ntiles = (p.KV + BC - 1u) / BC;
+    const uint lds_rb = rb * NW * BC * 64u;
+    [[dont_unroll]] for (uint t = 0; t < ntiles; t++) {
+        const uint j0 = t * BC;
+        // partial scores over this wave's 32 dims; K comes through SGPRs.
+        // the tile's base address is wave-uniform and each key adds a constant: one SMEM base + immediate offsets
+        const uint tb = (kvb + j0) * D4 + dw * DW4;
+        float s[BC];
+        [[unroll]] for (uint c = 0; c < BC; c++) {
+            const uint kb = tb + c * D4;
+            float acc = 0.0;
+            [[unroll]] for (uint i = 0; i < DW4; i++) {
+                const vec4 kk = k4[kb + i];
+                acc += q[i].x * kk.x;
+                acc += q[i].y * kk.y;
+                acc += q[i].z * kk.z;
+                acc += q[i].w * kk.w;
+            }
+            s[c] = acc;
+        }
+        // the row block's NW partials meet in LDS
+        const uint buf = (t & 1u) * (RB * NW * BC * 64u) + lds_rb;
+        [[unroll]] for (uint c = 0; c < BC; c++) {
+            sp[buf + (dw * BC + c) * 64u + lane] = s[c];
+        }
+        barrier();
+        [[unroll]] for (uint c = 0; c < BC; c++) {
+            float x = sp[buf + c * 64u + lane];
+            [[unroll]] for (uint w2 = 1; w2 < NW; w2++) {
+                x += sp[buf + (w2 * BC + c) * 64u + lane];
+            }
+            s[c] = (j0 + c < p.KV) ? x : NEG_INF;
+        }
+        // online softmax, all in this lane
+        float mx = M;
+        [[unroll]] for (uint c = 0; c < BC; c++) {
+            mx = max(mx, s[c]);
+        }
+        const float alpha = exp2(M - mx);
+        M = mx;
+        L *= alpha;
+        [[unroll]] for (uint i = 0; i < DW4; i++) {
+            o[i] *= alpha;
+        }
+        // O += P V; V comes through SGPRs
+        [[unroll]] for (uint c = 0; c < BC; c++) {
+            const float pc = exp2(s[c] - M);
+            L += pc;
+            const uint vb = tb + c * D4;
+            [[unroll]] for (uint i = 0; i < DW4; i++) {
+                o[i] += pc * v4[vb + i];
+            }
+        }
+    }
+
+    if (row < p.N) {
+        const float inv = L > 0.0 ? 1.0 / L : 0.0;
+        const uint ob = p.ooff + (row * p.H + h) * D4 + dw * DW4;
+        [[unroll]] for (uint i = 0; i < DW4; i++) {
+            o4[ob + i] = o[i] * inv;
+        }
+    }
+}

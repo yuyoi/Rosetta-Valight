@@ -69,9 +69,20 @@ ggml's generic binary shader rebuilds a 4D index for every element, with integer
 
 The result is exact (same f32 rounding, bit-identical pictures) and 1.45-3.2x faster. Anything else, and the add that ggml fuses with an RMS norm, stays stock.
 
-## 7. Flash-attention tiles
+## 7. Flash attention, row per lane (`fa_rpl.comp`)
 
-The stock scalar flash-attention shader picks its tile shapes with rules written for other GPUs. A sweep on Polaris found faster shapes for big batches: rows 16 / cols 32 / row-split 4 / D-split 16 for 128-wide heads, and 8 / 64 / 2 / 8 for 64-wide heads. That is 1.20-1.33x on random data but only ~1.06x on real image attention. Lesson: tune on real tensors, not random ones.
+The stock scalar flash-attention shader reaches about a third of the card's peak on image attention. Valight's kernel reuses the matvec idea:
+- **One query row per lane.** The waves of a row block split the head dims, 32 each, so a lane holds 32 Q values and 32 output accumulators in registers.
+- **K and V through the scalar unit.** A K or V row is the same for all 64 lanes of a wave, so it comes through SMEM into SGPRs, and every multiply-add takes it as the scalar operand. There's no LDS traffic for K/V and no shuffles, and a row's softmax stays inside one lane.
+- **Partial scores meet in LDS** once per tile of 8 keys. All waves add them in the same order, so they agree bit for bit on the softmax (base 2, with Q pre-scaled by log2 e).
+- **K/V are copied to f32 first** (a small pre-pass), with zero rows up to a multiple of 32. Tiles need no bounds checks, and every scalar load uses one base plus a fixed offset.
+- **Big batches put 3 (128-wide heads) or 6 (64-wide) row blocks in one workgroup**, so one K/V fetch feeds 192 or 384 rows.
+
+What mattered:
+- **Occupancy beats everything.** 16 keys per tile needs 104 VGPRs (2 waves per SIMD) and runs at half the speed of 8 keys per tile (84 VGPRs, 3 waves).
+- **The scalar cache sets the ceiling**, at about 2-2.5 TFLOPS. Every multiply-add needs its own scalar, which is the same wall the first GEMM try hit.
+
+Result: 1.3-1.8x per attention call inside SDXL and Anima, exact to ~1e-6 relative (about the same as stock's own tile changes). Masked attention (LLM prompts) stays on the stock shader, with tile shapes from a Polaris sweep: rows 16 / cols 32 / row-split 4 / D-split 16 for 128-wide heads, and 8 / 64 / 2 / 8 for 64-wide heads.
 
 ## 8. The Wan / Qwen-Image VAE on single images (`sdcpp_patch/`)
 
@@ -85,6 +96,8 @@ These VAEs are video VAEs with causal 3D convolutions: each conv sees the curren
 - **Two processes on one card** (a compute job + a memory job, hoping they overlap): the driver runs them in turn; 5 % saved.
 - **Reordering the int8 GEMM loop to cut scalar-register spills** (41 SGPRs spill): 14 % slower. The kernel is VALU-bound (~86 % busy) and only half its instructions are the 2-for-1 multiply-adds. The other half is nibble unpacking (19 %), the per-32 float rescale (17 %), 16-bit field flushes (8 %) and spill moves (5 %). More tokens per workgroup (C=16) or other wave counts were slower too.
 - **`--disable-segmented-compute`** for Anima: no change. The "82 graphs per step" in the perf log are GPU submits, not segments.
+- **Attention micro-benchmarks.** Polaris drops its memory clock to 300 MHz when the cores are busy but memory looks quiet, so a short benchmark ends up timing the memory clock instead of the kernel. The attention kernel looked no faster than stock in a micro-benchmark and was 1.4x inside Anima. Tile shapes tuned on random data looked 1.2-1.33x and gave 1.06x on real tensors. Measure in the real pipeline (`GGML_VK_PERF_LOGGER=1`).
+- **16 keys per attention tile**: 2 waves per SIMD instead of 3, 2x slower. Two row blocks per workgroup (8 waves) has the same problem.
 
 ## Credits
 

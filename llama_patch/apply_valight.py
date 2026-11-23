@@ -97,5 +97,16 @@ if s.count(fa_fn) == 1:
 else:
     print("  hook skipped: flash-attention tiles (function not found)")
 
+# 7. flash attention: Valight's row-per-lane kernel for unmasked big batches (image models), first in the function.
+#    GGML_VK_VALIGHT_NO_FA=1 keeps the stock shader.
+defs = [m for m in re.finditer(r"\bggml_vk_flash_attn\s*\(([^;{}]*)\)\s*\{", s)]
+if len(defs) == 1:
+    m = defs[0]
+    aff = "affine" if "affine" in m.group(1) else "nullptr"
+    s = s[:m.end()] + "\n    if (valight_try_fa(ctx, subctx, q, k, v, mask, sinks, dst, " + aff + ")) { return; }   // Valight" + s[m.end():]
+    print("  hook: ggml_vk_flash_attn")
+else:
+    print("  hook skipped (%d definitions): ggml_vk_flash_attn" % len(defs))
+
 open(path, "w", encoding="utf-8", newline="\n").write(s)
 print("patched", path)

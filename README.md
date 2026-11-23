@@ -37,7 +37,15 @@ Valight fills that gap: one RX 470 gets to about **70 % of an RTX 3060's chat sp
 
 Smaller MoE (OLMoE-1B-7B, one card): prompts +21 %, chat +8 %, 16 chats at once 2.2x.
 
-**Images too:** the same patch works in stable-diffusion.cpp. Flux.1-schnell (q4_K) at 1024 × 1024 with the model kept loaded: **111 s per image vs 137 s stock** (1.23x) on one RX 470, same composition and content.
+**Images too:** the same patch works in stable-diffusion.cpp. One RX 470, model kept loaded:
+
+| Per image | Stock | Valight | Change |
+|---|---|---|---|
+| Anima turbo, 768 px, 16 steps | 87.2 s | **52.2 s** | 1.67x |
+| Juggernaut XL, 768 px, 20 steps | 82.0 s | **59.2 s** | 1.38x |
+| Flux.1-schnell, 1024 px, 4 steps | 136.7 s | **111 s** | 1.23x |
+
+(Anima and Juggernaut use q4_K files plus the settings in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).)
 
 Full tables, caveats and the 3060 comparison: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
@@ -52,6 +60,8 @@ Full tables, caveats and the 3060 comparison: [docs/BENCHMARKS.md](docs/BENCHMAR
 | `mmq_q4k` + `quant_x` | int8 GEMM: two 8-bit tokens per full-rate 24-bit multiply-add (2 waves from 64 tokens, chunked for huge batches) | 1.47x stock at 512 tokens |
 | MoE variants (`MUL_MAT_ID`) | the same kernels per expert, work split across workgroups | prompts +21 % |
 | `mv_iq3s_rpl` | IQ3_S matvec with a 32 KB "ghost table" in LDS | 1.72x stock IQ3_S, faster than q4_K |
+| `binop` | f32 add / mul for same-shape, bias-row and per-channel layouts, plain vec4 streaming | 1.45-3.2x, exact |
+| FA tiles | flash-attention tile shapes picked for GCN (big batches) | ~1.06x on real attention |
 
 How each one works, and the dead ends: [docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md).
 
@@ -84,6 +94,8 @@ Switches (environment variables):
 | `GGML_VK_VALIGHT_NO_MOE` | unset | `1` = MoE experts stay stock |
 | `GGML_VK_VALIGHT_NO_IQ3` | unset | `1` = IQ3_S stays stock |
 | `GGML_VK_VALIGHT_MM_MIN` / `_INT8_MIN` | 48 / 8 | token count where the GEMM / int8 path takes over |
+| `GGML_VK_VALIGHT_NO_BINOP` | unset | `1` = element-wise add / mul stay stock |
+| `GGML_VK_VALIGHT_NO_FA_TILES` | unset | `1` = flash attention keeps llama.cpp's tile shapes |
 
 Supported weights: q4_K, q6_K, IQ3_S (2D, rows divisible by 64). Everything else, and the token embedding, runs stock. On first use each eligible weight is reordered in place on the GPU into Valight's layout; that takes a few seconds once per load. Weights that are overwritten, reloaded or streamed later (stable-diffusion.cpp offloading) are noticed through hooks on every buffer write and reordered again.
 
@@ -98,7 +110,10 @@ cmake -B build -DSD_VULKAN=ON && cmake --build build -j
 GGML_VK_VALIGHT=/path/to/Rosetta-Valight/kernels ./build/bin/sd-server --diffusion-model flux1-schnell-q4_k.gguf ...
 ```
 
-Keep the model loaded (`sd-server`, not one `sd-cli` run per image), otherwise loading and reordering eat the gain.
+Keep the model loaded (`sd-server`, not one `sd-cli` run per image), otherwise loading and reordering eat the gain. Three more image tips:
+- Convert SDXL / Anima files to q4_K (`sd-cli -M convert --type q4_K`) so their transformer layers take Valight's int8 path.
+- Skip `--vae-tiling` up to ~1 Mpx if it fits.
+- For Anima / Qwen-Image / Wan, apply `sdcpp_patch/apply_wan_vae_slice.py`, which makes VAE decode on single images ~2.3x faster on any GPU.
 
 ### Test it yourself
 

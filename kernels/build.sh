@@ -19,6 +19,7 @@ $G -o valight_quant.spv quant_x.comp                                            
 $G -DLLAMA_BINDINGS -o valight_mmq_q4k.spv mmq_q4k.comp                                    # int8 GEMM
 $G -DXSUM_IN_KERNEL -DLLAMA_BINDINGS -o valight_iq3s.spv mv_iq3s_rpl.comp                  # IQ3_S matvec
 $G -o valight_repack_iq3s.spv valight_repack_iq3s.comp
+$G -o valight_binop.spv binop.comp                                                         # fast f32 add / mul
 echo "kernels built"
 [ -n "$LL" ] || exit 0
 # --- harness variants (valight_mv) ---

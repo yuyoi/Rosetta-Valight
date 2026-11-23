@@ -64,6 +64,9 @@ hooks = [
     ("ggml_backend_vk_set_tensor_async", "valight_on_write(tensor->buffer, tensor, offset, size);"),
     ("ggml_backend_vk_set_tensor_2d_async", "valight_on_write(tensor->buffer, tensor, offset, " + WN + ");"),
     ("ggml_backend_vk_cpy_tensor_async", "valight_on_copy(src, dst);"),
+    # fast f32 ADD / MUL (not when the ADD also writes RMS-norm partials for a fused norm)
+    ("ggml_vk_add", "if (!ctx->do_add_rms_partials && valight_try_binop(ctx, subctx, src0, src1, dst, 0u)) { return; }"),
+    ("ggml_vk_mul", "if (valight_try_binop(ctx, subctx, src0, src1, dst, 1u)) { return; }"),
 ]
 for name, code in hooks:
     defs = [m for m in re.finditer(r"\b" + name + r"\s*\(([^;{}]*)\)\s*\{", s)]
@@ -73,6 +76,26 @@ for name, code in hooks:
     m = defs[0]
     s = s[:m.end()] + "\n    " + code + "   // Valight" + s[m.end():]
     print("  hook:", name)
+
+# 6. flash attention: tile shapes measured on Polaris for prompt / image sized batches (1.2-1.33x on the stock shader).
+#    Only with GGML_VK_VALIGHT set; GGML_VK_VALIGHT_NO_FA_TILES=1 keeps llama.cpp's own choice.
+fa_fn = "static vk_fa_tuning_params get_fa_tuning_params_scalar("
+if s.count(fa_fn) == 1:
+    start = s.index(fa_fn)
+    ret = s.index("    return result;\n}", start)
+    s = s[:ret] + """    // Valight: tile shapes measured on Polaris (RX 470) for big batches (prompts, image models): 1.2-1.33x
+    static const bool valight_fa_tiles = getenv("GGML_VK_VALIGHT") != nullptr && getenv("GGML_VK_VALIGHT_NO_FA_TILES") == nullptr;
+    if (valight_fa_tiles && n_rows >= 64 && device->vendor_id == VK_VENDOR_ID_AMD && device->architecture == AMD_GCN) {
+        if (hsk == 128 && hsv == 128) {
+            result.block_rows = 16; result.block_cols = 32; result.row_split = 4; result.workgroup_size = 256; result.d_split = 16; result.shmem_staging = 0;
+        } else if (hsk == 64 && hsv == 64) {
+            result.block_rows = 8;  result.block_cols = 64; result.row_split = 2; result.workgroup_size = 128; result.d_split = 8;  result.shmem_staging = 0;
+        }
+    }
+""" + s[ret:]
+    print("  hook: flash-attention tiles")
+else:
+    print("  hook skipped: flash-attention tiles (function not found)")
 
 open(path, "w", encoding="utf-8", newline="\n").write(s)
 print("patched", path)

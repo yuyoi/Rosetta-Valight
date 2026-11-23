@@ -58,12 +58,33 @@ The "ghost math" decode: a **32 KB table in LDS** holds, for every combination o
 
 The surprise: the LDS read was **not** the bottleneck. Building the 13-bit table address was (7 ops per 4 weights). Valight's IQ3_S layout re-packs the same 110 bytes so each group's upper index bits and signs sit in one dense 5-bit stream: one bitfield extract. 144 → 126 µs on a 4096×14336 matrix, against 217 µs stock.
 
+## 6. Element-wise add / mul
+
+ggml's generic binary shader rebuilds a 4D index for every element, with integer divisions that GCN emulates. It reaches only 17-40 % of the card's bandwidth, and broadcast adds are the slowest. Image models do thousands of these per step: conv bias, timestep embedding, residuals, linear bias. They were 13 % of an SDXL step.
+
+`binop.comp` handles the three layouts that matter with plain vec4 streaming:
+- same shape;
+- one row repeated over rows;
+- one value per channel plane.
+
+The result is exact (same f32 rounding, bit-identical pictures) and 1.45-3.2x faster. Anything else, and the add that ggml fuses with an RMS norm, stays stock.
+
+## 7. Flash-attention tiles
+
+The stock scalar flash-attention shader picks its tile shapes with rules written for other GPUs. A sweep on Polaris found faster shapes for big batches: rows 16 / cols 32 / row-split 4 / D-split 16 for 128-wide heads, and 8 / 64 / 2 / 8 for 64-wide heads. That is 1.20-1.33x on random data but only ~1.06x on real image attention. Lesson: tune on real tensors, not random ones.
+
+## 8. The Wan / Qwen-Image VAE on single images (`sdcpp_patch/`)
+
+These VAEs are video VAEs with causal 3D convolutions: each conv sees the current frame plus 2 padded frames before it. For a single image that padding is all zeros, so only the last temporal tap of the 3×3×3 kernel ever touches data. Running it as a 2D conv with that kernel slice gives the same result with a third of the work. This is a stable-diffusion.cpp change, not a kernel, and it helps any GPU.
+
 ## Dead ends (so you don't repeat them)
 
 - **ggml's own layout with row-per-lane:** correct but slow, every input load hits too many cache lines.
 - **4 rows per lane in the GEMM:** 256 VGPRs, slower than 2.
 - **int8 for IQ3_S:** the per-row sum of decoded weights costs what the trick saves.
 - **Two processes on one card** (a compute job + a memory job, hoping they overlap): the driver runs them in turn; 5 % saved.
+- **Reordering the int8 GEMM loop to cut scalar-register spills** (41 SGPRs spill): 14 % slower. The kernel is VALU-bound (~86 % busy) and only half its instructions are the 2-for-1 multiply-adds. The other half is nibble unpacking (19 %), the per-32 float rescale (17 %), 16-bit field flushes (8 %) and spill moves (5 %). More tokens per workgroup (C=16) or other wave counts were slower too.
+- **`--disable-segmented-compute`** for Anima: no change. The "82 graphs per step" in the perf log are GPU submits, not segments.
 
 ## Credits
 

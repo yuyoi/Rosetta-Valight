@@ -13,6 +13,7 @@ struct valight_push { uint32_t m, k, xstride, ystride, n; };
 struct valight_repack_push { uint32_t nsb, blk16, np, tail16, nunits; };
 struct valight_id_push { uint32_t m, k, xstride, ystride, n, nused, ne11, bs1, bs2, ds1, ds2, istride, nsplit; };
 struct valight_quant_push { uint32_t k, n, xstride, npairs, pad; };
+struct valight_binop_push { uint32_t n4, mode, op, row4, plane4, C, bN, pad; };
 
 struct valight_dev {
     bool tried = false;
@@ -33,6 +34,9 @@ struct valight_dev {
     std::vector<uint32_t> spv_iq3s, spv_rp_iq3s;
     vk_pipeline iq3s[8], repack_iq3s;   // IQ3_S ("smaller bore"): ghost-table matvec, tokens in chunks of 8
     bool iq3 = false;
+    std::vector<uint32_t> spv_binop;
+    vk_pipeline binop;              // fast f32 ADD / MUL (same shape, row bias, per-plane value)
+    bool binop_on = false;
     vk_buffer tmp;
     size_t n_repacked = 0;
     size_t bytes_repacked = 0;
@@ -202,10 +206,15 @@ static valight_dev * valight_get(ggml_backend_vk_context * ctx) {
                     J.iq3 = true;
                     valight_iq3_on = true;
                 }
+                if (getenv("GGML_VK_VALIGHT_NO_BINOP") == nullptr && valight_read_spv(d + "/valight_binop.spv", J.spv_binop)) {
+                    valight_make_pipe(ctx->device, J.binop, "valight_binop", J.spv_binop, 3, sizeof(valight_binop_push), {});
+                    J.binop_on = true;
+                }
                 J.tmp = ggml_vk_create_buffer_device(ctx->device, (size_t) 16 << 20);
                 J.ok = true;
-                GGML_LOG_INFO("Valight: on for %s (q4_K + q6_K matvec%s%s%s%s, kernels from %s)\n", ctx->device->name.c_str(),
-                              J.mm ? " + GEMM" : "", J.moe ? " + MoE" : "", J.mmq ? " + int8 GEMM" : "", J.iq3 ? " + IQ3_S" : "", dir);
+                GGML_LOG_INFO("Valight: on for %s (q4_K + q6_K matvec%s%s%s%s%s, kernels from %s)\n", ctx->device->name.c_str(),
+                              J.mm ? " + GEMM" : "", J.moe ? " + MoE" : "", J.mmq ? " + int8 GEMM" : "", J.iq3 ? " + IQ3_S" : "",
+                              J.binop_on ? " + add/mul" : "", dir);
             } else {
                 GGML_LOG_WARN("Valight: GGML_VK_VALIGHT=%s but the .spv files are missing there, staying stock\n", dir);
             }
@@ -281,6 +290,45 @@ static void valight_reorder(ggml_backend_vk_context * ctx, vk_context & subctx, 
     if (J->n_repacked == 1 || J->n_repacked % 64 == 0) {
         GGML_LOG_INFO("Valight: reordered %zu weight tensors (%.1f MB) so far\n", J->n_repacked, J->bytes_repacked / 1e6);
     }
+}
+
+// Fast f32 ADD (op 0) / MUL (op 1) for the three layouts image models use most; everything else stays stock.
+static bool valight_try_binop(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * src0, const ggml_tensor * src1,
+                              ggml_tensor * dst, uint32_t op) {
+    valight_dev * J = valight_get(ctx);   // nullptr when Valight is off
+    if (J == nullptr || !J->binop_on) {
+        return false;
+    }
+    if (src0->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst) || !ggml_are_same_shape(src0, dst)) {
+        return false;
+    }
+    const int64_t n = ggml_nelements(dst);
+    if (n % 4 != 0 || n / 4 > (int64_t) UINT32_MAX) {
+        return false;
+    }
+    valight_binop_push pc = { (uint32_t) (n / 4), 0, op, 1, 1, 1, 1, 0 };
+    if (ggml_are_same_shape(src0, src1)) {
+        pc.mode = 0;
+    } else if (src1->ne[0] == src0->ne[0] && src0->ne[0] % 4 == 0 && ggml_nelements(src1) == src1->ne[0]) {
+        pc.mode = 1;
+        pc.row4 = (uint32_t) (src0->ne[0] / 4);
+    } else if (src1->ne[0] == 1 && src1->ne[1] == 1 && src1->ne[2] == src0->ne[2] &&
+               (src1->ne[3] == 1 || src1->ne[3] == src0->ne[3]) && (src0->ne[0] * src0->ne[1]) % 4 == 0) {
+        pc.mode   = 2;
+        pc.plane4 = (uint32_t) (src0->ne[0] * src0->ne[1] / 4);
+        pc.C      = (uint32_t) src0->ne[2];
+        pc.bN     = (uint32_t) src1->ne[3];
+    } else {
+        return false;
+    }
+    vk_subbuffer dA = ggml_vk_tensor_subbuffer(ctx, src0);
+    vk_subbuffer dB = ggml_vk_tensor_subbuffer(ctx, src1);
+    vk_subbuffer dD = ggml_vk_tensor_subbuffer(ctx, dst);
+    const uint32_t groups = (uint32_t) std::min<int64_t>((n / 4 + 255) / 256, 4096);
+    ggml_pipeline_request_descriptor_sets(ctx, J->binop, 1);
+    ggml_vk_dispatch_pipeline(ctx, subctx, J->binop, { dA, dB, dD }, pc, { groups, 1, 1 });
+    return true;
 }
 
 static bool valight_try_mul_mat(ggml_backend_vk_context * ctx, vk_context & subctx, const struct ggml_cgraph * cgraph, int node_idx) {

@@ -1,0 +1,37 @@
+# Valight build (c) LLM check, 2026-11-23: add/mul kernel + FA tiles, one RX 470 8 GB, Qwen3-8B Q4_K_M, llama.cpp 374d90a.
+# stock = GGML_VK_VALIGHT unset, valight = set; same binary.
+
+########## stock
+=== ppl 40x512 (prompt path)
+3.31.660.314 I Final estimate: PPL = 9.3570 +/- 0.28596
+=== ppl 4x512 batch 1 (chat path)
+1.28.569.003 I Final estimate: PPL = 8.9926 +/- 0.89424
+=== llama-bench pp512 / tg128, flash attention off and on
+| qwen3 8B Q4_K - Medium         |   4.86 GiB |     8.19 B | Vulkan     |  99 |   0 |           pp512 |        175.27 ± 1.70 |
+| qwen3 8B Q4_K - Medium         |   4.86 GiB |     8.19 B | Vulkan     |  99 |   0 |           tg128 |         26.49 ± 0.03 |
+| qwen3 8B Q4_K - Medium         |   4.86 GiB |     8.19 B | Vulkan     |  99 |   1 |           pp512 |        179.92 ± 0.22 |
+| qwen3 8B Q4_K - Medium         |   4.86 GiB |     8.19 B | Vulkan     |  99 |   1 |           tg128 |         27.26 ± 0.04 |
+=== batched-bench 128+128, 1-16 chats
+|   128 |    128 |    1 |    256 |    0.759 |   168.62 |    4.864 |    26.31 |    5.623 |    45.52 |
+|   128 |    128 |    4 |   1024 |    2.862 |   178.88 |   10.760 |    47.58 |   13.623 |    75.17 |
+|   128 |    128 |    8 |   2048 |    5.636 |   181.69 |   21.278 |    48.12 |   26.914 |    76.09 |
+|   128 |    128 |   16 |   4096 |   11.237 |   182.26 |   44.279 |    46.25 |   55.516 |    73.78 |
+########## valight
+=== ppl 40x512 (prompt path)
+2.10.765.318 I Final estimate: PPL = 9.3564 +/- 0.28577
+=== ppl 4x512 batch 1 (chat path)
+1.17.157.064 I Final estimate: PPL = 8.9926 +/- 0.89424
+=== llama-bench pp512 / tg128, flash attention off and on
+| qwen3 8B Q4_K - Medium         |   4.86 GiB |     8.19 B | Vulkan     |  99 |   0 |           pp512 |        241.02 ± 0.04 |
+| qwen3 8B Q4_K - Medium         |   4.86 GiB |     8.19 B | Vulkan     |  99 |   0 |           tg128 |         31.68 ± 0.07 |
+| qwen3 8B Q4_K - Medium         |   4.86 GiB |     8.19 B | Vulkan     |  99 |   1 |           pp512 |        247.63 ± 0.14 |
+| qwen3 8B Q4_K - Medium         |   4.86 GiB |     8.19 B | Vulkan     |  99 |   1 |           tg128 |         32.88 ± 0.07 |
+=== batched-bench 128+128, 1-16 chats
+|   128 |    128 |    1 |    256 |    0.665 |   192.42 |    5.838 |    21.93 |    6.503 |    39.37 |
+|   128 |    128 |    4 |   1024 |    2.185 |   234.28 |    6.389 |    80.14 |    8.574 |   119.42 |
+|   128 |    128 |    8 |   2048 |    4.070 |   251.59 |   10.524 |    97.30 |   14.594 |   140.33 |
+|   128 |    128 |   16 |   4096 |    8.139 |   251.64 |   18.810 |   108.88 |   26.948 |   151.99 |
+LLM_AB_DONE
+
+# Note: the 1-chat valight row above (21.9 t/s) was a one-off clock dip right after load; rerun alone: 32.80 t/s generation,
+# 213 t/s prompt (no add/mul: 32.13 / 204; no FA tiles: 32.73 / 214; neither: 32.87 / 215).

@@ -1,0 +1,158 @@
+#version 450
+// Valight matvec, q6_K, "row per lane" (same design as mv_q4k_rpl.comp):
+//  - one ROW per lane, the wave's 64 lanes on the same superblock -> x is wave-uniform -> scalar loads (SGPRs)
+//  - weights in Valight's interleaved layout. Per (64-row block, superblock) chunk of 64 x 210 bytes:
+//    13 pieces of 16 B per row side by side (ql 0-7, qh 8-11, scales 12), then the 64 rows' 2-byte d.
+//  - q6_K value = 6-bit u - 32: sum x*(u-32) = sum x*u - 32*sum x, so the "-32" uses per-16 input sums
+//    (xsum.comp with G = 16 at binding 2, or with -DXSUM_IN_KERNEL made by the wave itself).
+//  - tokens: NCOLS per workgroup, workgroup row y = column chunk. -DLLAMA_BINDINGS: A = 0, x = 1, y = 2.
+// ggml q6_K block: ql[128] (low 4 bits), qh[64] (high 2 bits), int8 scales[16] (one per 16 weights), half d.
+// For half h (128 weights) and l = 0..31:
+//   w[128h + l]      = ql[64h + l] & 15      | ((qh[32h + l] >> 0) & 3) << 4
+//   w[128h + 32 + l] = ql[64h + 32 + l] & 15 | ((qh[32h + l] >> 2) & 3) << 4
+//   w[128h + 64 + l] = ql[64h + l] >> 4      | ((qh[32h + l] >> 4) & 3) << 4
+//   w[128h + 96 + l] = ql[64h + 32 + l] >> 4 | ((qh[32h + l] >> 6) & 3) << 4
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x_id = 3, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint R = 1;        // (unused, keeps the spec layout)
+layout(constant_id = 1) const uint NCOLS = 1;    // tokens per workgroup
+layout(constant_id = 2) const uint W = 8;        // waves per workgroup
+layout(constant_id = 3) const uint WGS = 512;    // = 64 * W
+
+#ifdef LLAMA_BINDINGS
+#define BIND_Y 2
+#else
+#define BIND_Y 3
+#endif
+
+layout(std430, binding = 0) restrict readonly buffer BA  { uvec4 a4[]; };
+layout(std430, binding = 0) restrict readonly buffer BA1 { uint  a1[]; };
+layout(std430, binding = 1) restrict readonly buffer BX  { vec4 x4[]; };
+#ifndef XSUM_IN_KERNEL
+layout(std430, binding = 2) restrict readonly buffer BS  { vec4 xs4[]; };   // per-16 sums of x
+#endif
+layout(std430, binding = BIND_Y) restrict writeonly buffer BY { float y[]; };
+
+#ifdef MUL_MAT_ID
+// MoE (ggml MUL_MAT_ID), few tokens: one workgroup row (y) per (token, expert slot) pair, NCOLS = 1 (see mv_q4k_rpl).
+layout(push_constant) uniform PC { uint m, k, xstride, ystride, n, nused, ne11, bs1, bs2, ds1, ds2, istride; } p;
+layout(std430, binding = 3) restrict readonly buffer BI { int ids[]; };
+#else
+layout(push_constant) uniform PC { uint m, k, xstride, ystride, n; } p;
+#endif
+
+shared float red[NCOLS * W * 64];
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint w    = gl_SubgroupID;
+    const uint nsb  = p.k / 256u;
+    const uint nj   = p.k / 16u;
+#ifdef MUL_MAT_ID
+    const uint pair = gl_WorkGroupID.y;
+    const uint tok  = pair / p.nused, slot = pair % p.nused;
+    const int  ex   = ids[tok * p.istride + slot];
+    const uint rb   = uint(max(ex, 0)) * (p.m / 64u) + gl_WorkGroupID.x;
+    const uint row  = gl_WorkGroupID.x * 64u + lane;
+    const uint col0 = 0u;
+    uint xcol[NCOLS];
+    [[unroll]] for (uint c = 0; c < NCOLS; ++c) xcol[c] = (slot % p.ne11) * p.bs1 + tok * p.bs2;
+#else
+    const uint rb   = gl_WorkGroupID.x;
+    const uint row  = rb * 64u + lane;
+    const uint col0 = gl_WorkGroupID.y * NCOLS;
+
+    uint xcol[NCOLS];
+    [[unroll]] for (uint c = 0; c < NCOLS; ++c) xcol[c] = min(col0 + c, p.n - 1u) * p.xstride;
+#endif
+
+    float acc[NCOLS];
+    [[unroll]] for (uint c = 0; c < NCOLS; ++c) acc[c] = 0.0;
+
+    for (uint sb = w; sb < nsb; sb += W) {
+        const uint chunk = (rb * nsb + sb) * 840u;          // 64 x 210 B = 840 x 16 B
+        const uint cu = chunk + lane;
+        const uvec4 scw = a4[cu + 12u * 64u];
+        const uint dw = a1[(chunk + 13u * 64u) * 4u + lane / 2u];
+        const float d = unpackHalf2x16(dw >> (16u * (lane & 1u))).x;
+
+#ifdef XSUM_IN_KERNEL
+        // per-16 sums of this superblock's inputs: lane l adds x[4l..4l+3], clusters of 4 lanes = one sub-block;
+        // the fold below reads sub-block s from lane 4s.
+        float xsv[NCOLS];
+        [[unroll]] for (uint c = 0; c < NCOLS; ++c) {
+            const vec4 xv = x4[(xcol[c] + sb * 256u) / 4u + lane];
+            xsv[c] = subgroupClusteredAdd((xv.x + xv.y) + (xv.z + xv.w), 4);
+        }
+#endif
+
+        [[unroll]] for (uint h = 0; h < 2; ++h) {
+            uvec4 ql[4], qh[2];
+            [[unroll]] for (uint j = 0; j < 4; ++j) ql[j] = a4[cu + (4u * h + j) * 64u];
+            [[unroll]] for (uint j = 0; j < 2; ++j) qh[j] = a4[cu + (8u + 2u * h + j) * 64u];
+
+            [[unroll]] for (uint hl = 0; hl < 2; ++hl) {        // l in [16 hl, 16 hl + 16): one 16-weight sub-block per quarter
+                float S[4][NCOLS];
+                [[unroll]] for (uint qq = 0; qq < 4; ++qq)
+                    [[unroll]] for (uint c = 0; c < NCOLS; ++c) S[qq][c] = 0.0;
+
+                [[unroll]] for (uint t4 = 0; t4 < 4; ++t4) {
+                    const uint t = 4u * hl + t4;                 // bytes l = 4t .. 4t+3
+                    const uint A = ql[t / 4u][t % 4u];           // ql[64h + 4t]
+                    const uint B = ql[2u + t / 4u][t % 4u];      // ql[64h + 32 + 4t]
+                    const uint Q = qh[t / 4u][t % 4u];           // qh[32h + 4t]
+                    const uint u1 = (A & 0x0F0F0F0Fu) | ((Q << 4) & 0x30303030u);
+                    const uint u2 = (B & 0x0F0F0F0Fu) | ((Q << 2) & 0x30303030u);
+                    const uint u3 = ((A >> 4) & 0x0F0F0F0Fu) | (Q & 0x30303030u);
+                    const uint u4 = ((B >> 4) & 0x0F0F0F0Fu) | ((Q >> 2) & 0x30303030u);
+                    vec4 f[4];
+                    f[0] = vec4(float(u1 & 0xFFu), float((u1 >> 8) & 0xFFu), float((u1 >> 16) & 0xFFu), float(u1 >> 24));
+                    f[1] = vec4(float(u2 & 0xFFu), float((u2 >> 8) & 0xFFu), float((u2 >> 16) & 0xFFu), float(u2 >> 24));
+                    f[2] = vec4(float(u3 & 0xFFu), float((u3 >> 8) & 0xFFu), float((u3 >> 16) & 0xFFu), float(u3 >> 24));
+                    f[3] = vec4(float(u4 & 0xFFu), float((u4 >> 8) & 0xFFu), float((u4 >> 16) & 0xFFu), float(u4 >> 24));
+                    [[unroll]] for (uint c = 0; c < NCOLS; ++c) {
+                        const uint xb = (xcol[c] + sb * 256u + 128u * h + 4u * t) / 4u;
+                        [[unroll]] for (uint qq = 0; qq < 4; ++qq) {
+                            const vec4 xv = x4[xb + 8u * qq];
+                            S[qq][c] = fma(xv.w, f[qq].w, fma(xv.z, f[qq].z, fma(xv.y, f[qq].y, fma(xv.x, f[qq].x, S[qq][c]))));
+                        }
+                    }
+                }
+
+                [[unroll]] for (uint qq = 0; qq < 4; ++qq) {
+                    const uint s = 8u * h + 2u * qq + hl;        // 16-weight sub-block 0..15
+                    const float sc = d * float(bitfieldExtract(int(scw[s / 4u]), int(8u * (s % 4u)), 8));
+                    [[unroll]] for (uint c = 0; c < NCOLS; ++c) {
+#ifdef XSUM_IN_KERNEL
+                        const float X = subgroupShuffle(xsv[c], 4u * s);
+#else
+                        const float X = xs4[(min(col0 + c, p.n - 1u) * nj + sb * 16u) / 4u + s / 4u][s % 4u];
+#endif
+                        acc[c] = fma(sc, fma(-32.0, X, S[qq][c]), acc[c]);
+                    }
+                }
+            }
+        }
+    }
+
+    [[unroll]] for (uint c = 0; c < NCOLS; ++c) red[(c * W + w) * 64u + lane] = acc[c];
+    barrier();
+    if (w == 0u) {
+        [[unroll]] for (uint c = 0; c < NCOLS; ++c) {
+            float s = 0.0;
+            [[unroll]] for (uint v = 0; v < W; ++v) s += red[(c * W + v) * 64u + lane];
+#ifdef MUL_MAT_ID
+            if (row < p.m) y[slot * p.ds1 + tok * p.ds2 + row] = ex < 0 ? 0.0 : s;
+#else
+            if (row < p.m && col0 + c < p.n) y[(col0 + c) * p.ystride + row] = s;
+#endif
+        }
+    }
+}

@@ -1,0 +1,52 @@
+#version 450
+// Valight: quantize tokens for the int8 GEMM (mmq_q4k.comp). Per token and 32-value block: dx = max|x| / 127,
+// xq = round(x / dx) in -127..127, x' = xq + 128 (0..255). Two tokens share one 32-bit value (x'_even | x'_odd << 16),
+// so one thread does one (token pair, block) and writes whole dwords (no two threads touch the same word).
+// out: xp[pair][k] (uint), xs[token][k/32] = (dx, sum xq). A missing odd token (n odd) is written as zeros.
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) restrict readonly buffer BX  { vec4 x4[]; };     // f32 tokens, row stride xstride
+layout(std430, binding = 1) restrict writeonly buffer BXP { uint xp[]; };
+layout(std430, binding = 2) restrict writeonly buffer BXS { vec2 xs[]; };
+
+layout(push_constant) uniform PC { uint k, n, xstride, npairs, pad; } p;
+
+void quant_block(const uint t, const uint b, out int q[32], out vec2 st) {
+    if (t >= p.n) {
+        [[unroll]] for (uint l = 0; l < 32; ++l) q[l] = 0;
+        st = vec2(0.0);
+        return;
+    }
+    vec4 v[8];
+    const uint base = (t * p.xstride + 32u * b) / 4u;
+    float amax = 0.0;
+    [[unroll]] for (uint e = 0; e < 8; ++e) {
+        v[e] = x4[base + e];
+        amax = max(amax, max(max(abs(v[e].x), abs(v[e].y)), max(abs(v[e].z), abs(v[e].w))));
+    }
+    const float dx = amax / 127.0;
+    const float id = dx > 0.0 ? 1.0 / dx : 0.0;
+    int s = 0;
+    [[unroll]] for (uint e = 0; e < 8; ++e) {
+        const ivec4 r = clamp(ivec4(round(v[e] * id)), ivec4(-127), ivec4(127));
+        q[4u * e] = r.x; q[4u * e + 1u] = r.y; q[4u * e + 2u] = r.z; q[4u * e + 3u] = r.w;
+        s += r.x + r.y + r.z + r.w;
+    }
+    st = vec2(dx, float(s));
+}
+
+void main() {
+    const uint id = gl_GlobalInvocationID.x;
+    const uint nb = p.k / 32u;
+    if (id >= p.npairs * nb) return;
+    const uint pr = id / nb, b = id % nb;
+    int qa[32], qb[32];
+    vec2 sa, sb;
+    quant_block(2u * pr, b, qa, sa);
+    quant_block(2u * pr + 1u, b, qb, sb);
+    [[unroll]] for (uint l = 0; l < 32; ++l)
+        xp[pr * p.k + 32u * b + l] = uint(qa[l] + 128) | (uint(qb[l] + 128) << 16);
+    if (2u * pr < p.n)      xs[(2u * pr) * nb + b] = sa;
+    if (2u * pr + 1u < p.n) xs[(2u * pr + 1u) * nb + b] = sb;
+}

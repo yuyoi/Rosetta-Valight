@@ -1,0 +1,5 @@
+*.spv
+valight_mv
+*.gguf
+*.log
+__pycache__/

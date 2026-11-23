@@ -1,0 +1,39 @@
+#version 450
+// Valight: reorder ggml q4_K / q6_K blocks into Valight's interleaved layout, on the GPU.
+// Works on a range of whole 64-row bands: src = a copy of the range in ggml order, dst = the same range in place.
+// Per (band, superblock) chunk of 64 x blk bytes: the 16-byte pieces of the 64 rows side by side (q4_K 9 pieces,
+// q6_K 13), then for q6_K the 64 rows' 2-byte d. Each thread writes one 16-byte unit (8 x 16-bit), so no two threads
+// touch the same dword. Source reads are 16-bit (q6_K blocks are 210 B: only 2-byte aligned).
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) restrict readonly buffer S { uint s32[]; };    // ggml order
+layout(std430, binding = 1) restrict writeonly buffer D { uvec4 d4[]; };   // interleaved
+
+layout(push_constant) uniform PC {
+    uint nsb;      // superblocks per row
+    uint blk16;    // block size in 16-bit units: 72 (q4_K) or 105 (q6_K)
+    uint np;       // whole 16-byte pieces per block: 9 or 13
+    uint tail16;   // 16-bit units left after the pieces: 0 or 1
+    uint nunits;   // 16-byte dst units in this range
+} p;
+
+uint rd16(uint i) { return (s32[i >> 1] >> ((i & 1u) * 16u)) & 0xFFFFu; }
+
+void main() {
+    const uint u = gl_GlobalInvocationID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x * 256u;
+    if (u >= p.nunits) return;
+    const uint cs = 64u * p.blk16;             // 16-bit units per (band, superblock) chunk
+    const uint e0 = u * 8u;
+    const uint chunk = e0 / cs, w0 = e0 % cs;
+    const uint rb = chunk / p.nsb, sb = chunk % p.nsb;
+    uint v[8];
+    [[unroll]] for (uint j = 0; j < 8; ++j) {
+        const uint w = w0 + j;
+        uint r, o;
+        if (w < p.np * 512u) { r = (w >> 3) & 63u; o = (w >> 9) * 8u + (w & 7u); }
+        else { const uint t = w - p.np * 512u; r = t / p.tail16; o = p.np * 8u + t % p.tail16; }
+        v[j] = rd16(((rb * 64u + r) * p.nsb + sb) * p.blk16 + o);
+    }
+    d4[u] = uvec4(v[0] | (v[1] << 16), v[2] | (v[3] << 16), v[4] | (v[5] << 16), v[6] | (v[7] << 16));
+}

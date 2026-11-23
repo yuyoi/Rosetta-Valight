@@ -1,0 +1,158 @@
+#version 450
+// Valight GEMM v3, q6_K x f32 (same design as mm3_q4k_rpl.comp, incl. -DMUL_MAT_ID for MoE): x tile (NCOLS tokens x 256 inputs) staged in LDS once
+// per workgroup, W waves x R row blocks of 64 rows (row per lane), every weight dequantized once to a float register
+// (w = d*sc*(u-32)) and used for NCOLS tokens. Interleaved layout per (64-row block, superblock): 13 x 16-byte
+// pieces per row side by side (ql 0-7, qh 8-11, scales 12), then the 64 rows' 2-byte d.
+// For half h and l = 4t..4t+3 (t = 0..7), the 16 weights are 128h + 32qq + l (qq = 0..3), sub-block 8h + 2qq + (t >= 4).
+// -DLLAMA_BINDINGS: A = 0, x = 1, y = 2 (llama.cpp); otherwise y = 3 (harness).
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+layout(local_size_x_id = 3, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint R = 2;        // rows per lane (row blocks of 64 per wave)
+layout(constant_id = 1) const uint NCOLS = 16;   // tokens per workgroup
+layout(constant_id = 2) const uint W = 4;        // waves per workgroup
+layout(constant_id = 3) const uint WGS = 256;    // = 64 * W
+
+#ifdef LLAMA_BINDINGS
+#define BIND_Y 2
+#else
+#define BIND_Y 3
+#endif
+
+layout(std430, binding = 0) restrict readonly buffer BA  { uvec4 a4[]; };
+layout(std430, binding = 0) restrict readonly buffer BA1 { uint  a1[]; };
+layout(std430, binding = 1) restrict readonly buffer BX  { vec4 x4[]; };
+layout(std430, binding = BIND_Y) restrict writeonly buffer BY { float y[]; };
+
+shared vec4 xt[NCOLS * 64];
+
+#ifdef MUL_MAT_ID
+// MoE, many tokens: workgroup row y = one expert; collects its (token, slot) pairs, then tiles over them (mm3_q4k_rpl)
+#define MAXP 1024u
+layout(push_constant) uniform PC { uint m, k, xstride, ystride, n, nused, ne11, bs1, bs2, ds1, ds2, istride, nsplit; } p;
+layout(std430, binding = 3) restrict readonly buffer BI { int ids[]; };
+shared uint plist[MAXP];
+shared uint pcount;
+shared uint wtot[W];
+uint g_cnt;
+uint col_x(uint c) { const uint q = plist[min(c, g_cnt - 1u)]; return ((q % p.nused) % p.ne11) * p.bs1 + (q / p.nused) * p.bs2; }
+uint col_y(uint c) { const uint q = plist[c]; return (q % p.nused) * p.ds1 + (q / p.nused) * p.ds2; }
+bool col_ok(uint c) { return c < g_cnt; }
+#else
+layout(push_constant) uniform PC { uint m, k, xstride, ystride, n; } p;
+uint col_x(uint c) { return min(c, p.n - 1u) * p.xstride; }
+uint col_y(uint c) { return c * p.ystride; }
+bool col_ok(uint c) { return c < p.n; }
+#endif
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint w    = gl_SubgroupID;
+    const uint tid  = gl_LocalInvocationIndex;
+    const uint nrb  = (p.m + 63u) / 64u;
+    const uint nsb  = p.k / 256u;
+    uint rbs[R];
+    [[unroll]] for (uint r = 0; r < R; ++r) rbs[r] = (gl_WorkGroupID.x * W + w) * R + r;
+
+#ifdef MUL_MAT_ID
+    const uint expert = gl_WorkGroupID.y / p.nsplit;     // nsplit workgroups share one expert's tokens
+    const uint split  = gl_WorkGroupID.y % p.nsplit;
+    // the pair list must come out in the SAME order in every workgroup that shares this expert (they split it by
+    // chunk), so no atomics: a stable compaction by pair index (wave ballot + per-wave totals in LDS)
+    if (tid == 0u) pcount = 0u;
+    barrier();
+    for (uint q0 = 0u; q0 < p.n; q0 += WGS) {
+        const uint q = q0 + tid;
+        const bool hit = q < p.n && ids[(q / p.nused) * p.istride + q % p.nused] == int(expert);
+        const uvec4 bal = subgroupBallot(hit);
+        const uint before = subgroupBallotExclusiveBitCount(bal);
+        if (gl_SubgroupInvocationID == 0u) wtot[w] = subgroupBallotBitCount(bal);
+        barrier();
+        uint off = pcount;
+        for (uint v = 0u; v < w; ++v) off += wtot[v];
+        if (hit && off + before < MAXP) plist[off + before] = q;
+        barrier();
+        if (tid == 0u) {
+            uint t = 0u;
+            for (uint v = 0u; v < W; ++v) t += wtot[v];
+            pcount += t;
+        }
+        barrier();
+    }
+    g_cnt = min(pcount, MAXP);
+    const uint rbase = expert * nrb;
+    const uint cbeg = split * NCOLS, cend = g_cnt, cstep = p.nsplit * NCOLS;
+#else
+    const uint rbase = 0u;
+    const uint cbeg = gl_WorkGroupID.y * NCOLS, cend = cbeg + 1u, cstep = NCOLS;   // one tile
+#endif
+
+    for (uint col0 = cbeg; col0 < cend; col0 += cstep) {
+    float acc[R][NCOLS];
+    [[unroll]] for (uint r = 0; r < R; ++r)
+        [[unroll]] for (uint c = 0; c < NCOLS; ++c) acc[r][c] = 0.0;
+
+    for (uint sb = 0; sb < nsb; ++sb) {
+        barrier();
+        [[unroll]] for (uint u = 0; u < (NCOLS * 64u) / WGS; ++u) {
+            const uint idx = tid + u * WGS;
+            const uint c = idx / 64u, j = idx % 64u;
+            xt[idx] = x4[(col_x(col0 + c) + sb * 256u) / 4u + j];
+        }
+        barrier();
+
+        uint cu[R]; float d[R];
+        [[unroll]] for (uint r = 0; r < R; ++r) {
+            const uint chunk = ((rbase + min(rbs[r], nrb - 1u)) * nsb + sb) * 840u;   // 64 x 210 B = 840 x 16 B
+            cu[r] = chunk + lane;
+            const uint dw = a1[(chunk + 13u * 64u) * 4u + lane / 2u];
+            d[r] = unpackHalf2x16(dw >> (16u * (lane & 1u))).x;
+        }
+
+        [[dont_unroll]] for (uint it = 0; it < 4u; ++it) {            // it = 2h + hl
+            const uint h = it >> 1, hl = it & 1u;
+            uvec4 A[R], B[R], Q[R]; float dsc[R][4];
+            [[unroll]] for (uint r = 0; r < R; ++r) {
+                A[r] = a4[cu[r] + (4u * h + hl) * 64u];             // ql[64h + 16hl ..]
+                B[r] = a4[cu[r] + (4u * h + 2u + hl) * 64u];        // ql[64h + 32 + 16hl ..]
+                Q[r] = a4[cu[r] + (8u + 2u * h + hl) * 64u];        // qh[32h + 16hl ..]
+                const uvec4 scw = a4[cu[r] + 12u * 64u];
+                [[unroll]] for (uint qq = 0; qq < 4; ++qq) {
+                    const uint s = 8u * h + 2u * qq + hl;            // 16-weight sub-block
+                    dsc[r][qq] = d[r] * float(bitfieldExtract(int(scw[s / 4u]), int(8u * (s % 4u)), 8));
+                }
+            }
+            [[unroll]] for (uint t4 = 0; t4 < 4u; ++t4) {           // bytes l = 16hl + 4t4 .. +3
+                vec4 wv[R][4];
+                [[unroll]] for (uint r = 0; r < R; ++r) {
+                    const uint a = A[r][t4], b = B[r][t4], q = Q[r][t4];
+                    const uint u1 = (a & 0x0F0F0F0Fu) | ((q << 4) & 0x30303030u);
+                    const uint u2 = (b & 0x0F0F0F0Fu) | ((q << 2) & 0x30303030u);
+                    const uint u3 = ((a >> 4) & 0x0F0F0F0Fu) | (q & 0x30303030u);
+                    const uint u4 = ((b >> 4) & 0x0F0F0F0Fu) | ((q >> 2) & 0x30303030u);
+                    wv[r][0] = fma(vec4(float(u1 & 0xFFu), float((u1 >> 8) & 0xFFu), float((u1 >> 16) & 0xFFu), float(u1 >> 24)), vec4(dsc[r][0]), vec4(-32.0 * dsc[r][0]));
+                    wv[r][1] = fma(vec4(float(u2 & 0xFFu), float((u2 >> 8) & 0xFFu), float((u2 >> 16) & 0xFFu), float(u2 >> 24)), vec4(dsc[r][1]), vec4(-32.0 * dsc[r][1]));
+                    wv[r][2] = fma(vec4(float(u3 & 0xFFu), float((u3 >> 8) & 0xFFu), float((u3 >> 16) & 0xFFu), float(u3 >> 24)), vec4(dsc[r][2]), vec4(-32.0 * dsc[r][2]));
+                    wv[r][3] = fma(vec4(float(u4 & 0xFFu), float((u4 >> 8) & 0xFFu), float((u4 >> 16) & 0xFFu), float(u4 >> 24)), vec4(dsc[r][3]), vec4(-32.0 * dsc[r][3]));
+                }
+                [[unroll]] for (uint c = 0; c < NCOLS; ++c) {
+                    [[unroll]] for (uint qq = 0; qq < 4; ++qq) {
+                        const vec4 xv = xt[c * 64u + 32u * h + 8u * qq + 4u * hl + t4];   // inputs 128h + 32qq + 16hl + 4t4
+                        [[unroll]] for (uint r = 0; r < R; ++r)
+                            acc[r][c] = fma(xv.w, wv[r][qq].w, fma(xv.z, wv[r][qq].z, fma(xv.y, wv[r][qq].y, fma(xv.x, wv[r][qq].x, acc[r][c]))));
+                    }
+                }
+            }
+        }
+    }
+
+    [[unroll]] for (uint r = 0; r < R; ++r) {
+        const uint row = rbs[r] * 64u + lane;
+        [[unroll]] for (uint c = 0; c < NCOLS; ++c)
+            if (row < p.m && col_ok(col0 + c)) y[col_y(col0 + c) + row] = acc[r][c];
+    }
+    }   // tile loop
+}

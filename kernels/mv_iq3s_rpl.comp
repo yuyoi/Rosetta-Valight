@@ -1,0 +1,134 @@
+#version 450
+// Valight matvec, IQ3_S ("the smaller bore"), row per lane like mv_q4k_rpl / mv_q6k_rpl:
+//  - one ROW per lane, the wave's 64 lanes on the same superblock -> x is wave-uniform -> scalar loads (SGPRs)
+//  - IQ3_S block (110 B / 256 weights): half d, qs[64] (grid index low 8 bits), qh[8] (index bit 8), signs[32],
+//    scales[4] (4-bit, per 32). Value = d * (1 + 2*scale) * grid[index][j] * sign.
+//  - Valight layout per (64-row block, superblock) chunk of 64 x 110 B = 440 x 16 B:
+//    units 0-255: qs as 4 pieces of 16 B per row side by side, 256-383: hi stream dwords 0-7 (2 pieces), then
+//    hi dwords 8-9 (8 B per row, 384-415), scales 4 B per row (416-431), d 2 B per row (432-439).
+//    "hi stream": per 4-weight group g (0..63) the 5 bits qh-bit | signs4 << 1, packed densely at bit 5g (320 bits).
+//    Same information and size as ggml (qh 8 B + signs 32 B = 40 B), arranged so one bitfield extract gets a group's
+//    upper index bits (the native layout cost 7 instructions per group to build the table address).
+//  - "Ghost math" decode: a 32 KB table in LDS holds, for every (4 signs, 9-bit index), the 4 values as bytes
+//    16 + sign*g (1..31). Trick: the grid magnitudes are odd 1..15, and for odd g, 16 - g == g ^ 0x0E, 16 + g == g ^ 0x10.
+//    One LDS read per 4 weights, then byte -> float converts; the "+16" comes off per 32 weights with the input sum.
+//  - tokens: NCOLS per workgroup, workgroup row y = column chunk. -DLLAMA_BINDINGS: A = 0, x = 1, y = 2.
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x_id = 3, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint R = 1;        // (unused, keeps the spec layout)
+layout(constant_id = 1) const uint NCOLS = 1;    // tokens per workgroup
+layout(constant_id = 2) const uint W = 4;        // waves per workgroup (split k)
+layout(constant_id = 3) const uint WGS = 256;    // = 64 * W
+
+#ifdef LLAMA_BINDINGS
+#define BIND_Y 2
+#else
+#define BIND_Y 3
+#endif
+
+layout(std430, binding = 0) restrict readonly buffer BA  { uvec4 a4[]; };
+layout(std430, binding = 0) restrict readonly buffer BA2 { uvec2 a2[]; };
+layout(std430, binding = 0) restrict readonly buffer BA1 { uint  a1[]; };
+layout(std430, binding = 1) restrict readonly buffer BX  { vec4 x4[]; };
+#ifndef XSUM_IN_KERNEL
+layout(std430, binding = 2) restrict readonly buffer BS  { float xs[]; };   // per-32 sums of x
+#endif
+layout(std430, binding = BIND_Y) restrict writeonly buffer BY { float y[]; };
+
+layout(push_constant) uniform PC { uint m, k, xstride, ystride, n; } p;
+
+#include "iq3s_grid.glsl"
+
+shared uint T[8192];   // [signs4 << 9 | index9] -> 4 bytes of 16 + sign*g; reused for the final reduction
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint w    = gl_SubgroupID;
+    const uint nsb  = p.k / 256u;
+    const uint rb   = gl_WorkGroupID.x;
+    const uint row  = rb * 64u + lane;
+    const uint col0 = gl_WorkGroupID.y * NCOLS;
+
+    // ---- the ghost table: 512 grid entries x 16 sign patterns, one XOR each ----
+    for (uint i = gl_LocalInvocationIndex; i < 512u; i += WGS) {
+        const uint g = iq3s_grid[i] ^ 0x10101010u;
+        [[unroll]] for (uint s = 0; s < 16u; ++s) {
+            const uint m = ((s & 1u) * 0x1Eu) | ((s & 2u) * (0x1Eu << 7)) | ((s & 4u) * (0x1Eu << 14)) | ((s & 8u) * (0x1Eu << 21));
+            T[(s << 9) | i] = g ^ m;
+        }
+    }
+    barrier();
+
+    uint xcol[NCOLS];
+    [[unroll]] for (uint c = 0; c < NCOLS; ++c) xcol[c] = min(col0 + c, p.n - 1u) * p.xstride;
+
+    float acc[NCOLS];
+    [[unroll]] for (uint c = 0; c < NCOLS; ++c) acc[c] = 0.0;
+
+    for (uint sb = w; sb < nsb; sb += W) {
+        const uint chunk = (rb * nsb + sb) * 440u;
+        const uint cu = chunk + lane;
+        uvec4 qs[4], hv[2];
+        [[unroll]] for (uint j = 0; j < 4; ++j) qs[j] = a4[cu + j * 64u];
+        [[unroll]] for (uint j = 0; j < 2; ++j) hv[j] = a4[cu + (4u + j) * 64u];
+        const uvec2 hx = a2[(chunk + 384u) * 2u + lane];
+        const uint H[10] = uint[10](hv[0].x, hv[0].y, hv[0].z, hv[0].w, hv[1].x, hv[1].y, hv[1].z, hv[1].w, hx.x, hx.y);
+        const uint scw = a1[(chunk + 416u) * 4u + lane];
+        const uint dw  = a1[(chunk + 432u) * 4u + lane / 2u];
+        const float d = unpackHalf2x16(dw >> (16u * (lane & 1u))).x;
+
+#ifdef XSUM_IN_KERNEL
+        // per-32 sums of this superblock's inputs: lane l adds x[4l..4l+3], clusters of 8 lanes = one sub-block;
+        // sub-block ib is read from lane 8 ib.
+        float xsv[NCOLS];
+        [[unroll]] for (uint c = 0; c < NCOLS; ++c) {
+            const vec4 xv = x4[(xcol[c] + sb * 256u) / 4u + lane];
+            xsv[c] = subgroupClusteredAdd((xv.x + xv.y) + (xv.z + xv.w), 8);
+        }
+#endif
+
+        [[unroll]] for (uint ib = 0; ib < 8u; ++ib) {             // 32-weight sub-blocks
+            const uint qsA = qs[ib / 2u][2u * (ib % 2u)], qsB = qs[ib / 2u][2u * (ib % 2u) + 1u];
+            float S[NCOLS];
+            [[unroll]] for (uint c = 0; c < NCOLS; ++c) S[c] = 0.0;
+            [[unroll]] for (uint kk = 0; kk < 8u; ++kk) {          // groups of 4 weights
+                const uint lo = bitfieldExtract(kk < 4u ? qsA : qsB, int(8u * (kk % 4u)), 8);
+                const uint P = 5u * (8u * ib + kk), hw = P / 32u, ho = P % 32u;   // compile-time after unrolling
+                const uint hi = ho <= 27u ? bitfieldExtract(H[hw], int(ho), 5)
+                                          : ((H[hw] >> ho) | (H[hw + 1u] << (32u - ho))) & 31u;
+                const uint e = T[(hi << 8) | lo];
+                const vec4 f = vec4(float(e & 0xFFu), float((e >> 8) & 0xFFu), float((e >> 16) & 0xFFu), float(e >> 24));
+                [[unroll]] for (uint c = 0; c < NCOLS; ++c) {
+                    const vec4 xv = x4[(xcol[c] + sb * 256u + 32u * ib + 4u * kk) / 4u];
+                    S[c] = fma(xv.w, f.w, fma(xv.z, f.z, fma(xv.y, f.y, fma(xv.x, f.x, S[c]))));
+                }
+            }
+            const float dsc = d * float(1u + 2u * bitfieldExtract(scw, int(4u * ib), 4));
+            [[unroll]] for (uint c = 0; c < NCOLS; ++c) {
+#ifdef XSUM_IN_KERNEL
+                const float X = subgroupShuffle(xsv[c], 8u * ib);
+#else
+                const float X = xs[min(col0 + c, p.n - 1u) * (p.k / 32u) + sb * 8u + ib];
+#endif
+                acc[c] = fma(dsc, fma(-16.0, X, S[c]), acc[c]);
+            }
+        }
+    }
+
+    barrier();   // everyone is done with the table: reuse it for the reduction over waves
+    [[unroll]] for (uint c = 0; c < NCOLS; ++c) T[(c * W + w) * 64u + lane] = floatBitsToUint(acc[c]);
+    barrier();
+    if (w == 0u) {
+        [[unroll]] for (uint c = 0; c < NCOLS; ++c) {
+            float s = 0.0;
+            [[unroll]] for (uint v = 0; v < W; ++v) s += uintBitsToFloat(T[(c * W + v) * 64u + lane]);
+            if (row < p.m && col0 + c < p.n) y[(col0 + c) * p.ystride + row] = s;
+        }
+    }
+}

@@ -1,0 +1,158 @@
+#version 450
+// Valight GEMM v3, q4_K x f32 (prompts, big batches; later training). v3 = x tile in LDS + R rows per lane (register
+// blocking: every x value read from LDS feeds R FMAs, so LDS delivery, which gives each lane its own copy, drops by R).
+//  - workgroup = W waves x R row blocks of 64 rows (row per lane) x NCOLS tokens; all waves walk k together
+//  - weights: Valight interleaved layout (1 KB coalesced loads); each weight dequantized once to a float register
+//    (w = d*sc*q - dmin*m), then one FMA per token
+//  - -DMUL_MAT_ID (MoE, many tokens): workgroup row y = one expert. The workgroup collects the (token, slot) pairs
+//    routed to its expert into LDS, then runs the same tile over them in chunks of NCOLS: each expert's weights are
+//    read once per chunk instead of once per token.
+// -DLLAMA_BINDINGS: A = 0, x = 1, y = 2 (+ ids = 3) (llama.cpp); otherwise y = 3 (harness).
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+layout(local_size_x_id = 3, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint R = 2;        // rows per lane (row blocks of 64 per wave)
+layout(constant_id = 1) const uint NCOLS = 16;   // tokens per tile
+layout(constant_id = 2) const uint W = 4;        // waves per workgroup
+layout(constant_id = 3) const uint WGS = 256;    // = 64 * W
+
+#ifdef LLAMA_BINDINGS
+#define BIND_Y 2
+#else
+#define BIND_Y 3
+#endif
+
+layout(std430, binding = 0) restrict readonly buffer BA { uvec4 a4[]; };   // interleaved q4_K
+layout(std430, binding = 1) restrict readonly buffer BX { vec4 x4[]; };
+layout(std430, binding = BIND_Y) restrict writeonly buffer BY { float y[]; };
+
+shared vec4 xt[NCOLS * 64];                      // x tile: NCOLS tokens x 256 inputs
+
+#ifdef MUL_MAT_ID
+#define MAXP 1024u
+layout(push_constant) uniform PC { uint m, k, xstride, ystride, n, nused, ne11, bs1, bs2, ds1, ds2, istride, nsplit; } p;
+layout(std430, binding = 3) restrict readonly buffer BI { int ids[]; };
+shared uint plist[MAXP];                         // (token, slot) pairs routed to this workgroup's expert
+shared uint pcount;
+shared uint wtot[W];
+uint g_cnt;
+uint col_x(uint c) { const uint q = plist[min(c, g_cnt - 1u)]; return ((q % p.nused) % p.ne11) * p.bs1 + (q / p.nused) * p.bs2; }
+uint col_y(uint c) { const uint q = plist[c]; return (q % p.nused) * p.ds1 + (q / p.nused) * p.ds2; }
+bool col_ok(uint c) { return c < g_cnt; }
+#else
+layout(push_constant) uniform PC { uint m, k, xstride, ystride, n; } p;
+uint col_x(uint c) { return min(c, p.n - 1u) * p.xstride; }
+uint col_y(uint c) { return c * p.ystride; }
+bool col_ok(uint c) { return c < p.n; }
+#endif
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint w    = gl_SubgroupID;
+    const uint tid  = gl_LocalInvocationIndex;
+    const uint nrb  = (p.m + 63u) / 64u;         // row blocks per matrix (per expert for MoE)
+    const uint nsb  = p.k / 256u;
+    uint rbs[R];                                 // this lane's row blocks (clamped later: waves past the end still stage x)
+    [[unroll]] for (uint r = 0; r < R; ++r) rbs[r] = (gl_WorkGroupID.x * W + w) * R + r;
+
+#ifdef MUL_MAT_ID
+    const uint expert = gl_WorkGroupID.y / p.nsplit;     // nsplit workgroups share one expert's tokens
+    const uint split  = gl_WorkGroupID.y % p.nsplit;
+    // the pair list must come out in the SAME order in every workgroup that shares this expert (they split it by
+    // chunk), so no atomics: a stable compaction by pair index (wave ballot + per-wave totals in LDS)
+    if (tid == 0u) pcount = 0u;
+    barrier();
+    for (uint q0 = 0u; q0 < p.n; q0 += WGS) {
+        const uint q = q0 + tid;
+        const bool hit = q < p.n && ids[(q / p.nused) * p.istride + q % p.nused] == int(expert);
+        const uvec4 bal = subgroupBallot(hit);
+        const uint before = subgroupBallotExclusiveBitCount(bal);
+        if (gl_SubgroupInvocationID == 0u) wtot[w] = subgroupBallotBitCount(bal);
+        barrier();
+        uint off = pcount;
+        for (uint v = 0u; v < w; ++v) off += wtot[v];
+        if (hit && off + before < MAXP) plist[off + before] = q;
+        barrier();
+        if (tid == 0u) {
+            uint t = 0u;
+            for (uint v = 0u; v < W; ++v) t += wtot[v];
+            pcount += t;
+        }
+        barrier();
+    }
+    g_cnt = min(pcount, MAXP);
+    const uint rbase = expert * nrb;
+    const uint cbeg = split * NCOLS, cend = g_cnt, cstep = p.nsplit * NCOLS;
+#else
+    const uint rbase = 0u;
+    const uint cbeg = gl_WorkGroupID.y * NCOLS, cend = cbeg + 1u, cstep = NCOLS;   // one tile
+#endif
+
+    for (uint col0 = cbeg; col0 < cend; col0 += cstep) {
+        float acc[R][NCOLS];
+        [[unroll]] for (uint r = 0; r < R; ++r)
+            [[unroll]] for (uint c = 0; c < NCOLS; ++c) acc[r][c] = 0.0;
+
+        for (uint sb = 0; sb < nsb; ++sb) {
+            barrier();                           // everyone is done with the previous tile
+            [[unroll]] for (uint u = 0; u < (NCOLS * 64u) / WGS; ++u) {
+                const uint idx = tid + u * WGS;
+                const uint c = idx / 64u, j = idx % 64u;
+                xt[idx] = x4[(col_x(col0 + c) + sb * 256u) / 4u + j];
+            }
+            barrier();
+
+            uint ub[R]; vec2 dm[R]; uint sl[R], ml[R], shh[R], mh[R];
+            [[unroll]] for (uint r = 0; r < R; ++r) {
+                ub[r] = ((rbase + min(rbs[r], nrb - 1u)) * nsb + sb) * 576u + lane;   // 9 pieces x 64 rows
+                const uvec4 h = a4[ub[r]];
+                dm[r]  = unpackHalf2x16(h.x);
+                sl[r]  = h.y & 0x3F3F3F3Fu;
+                ml[r]  = h.z & 0x3F3F3F3Fu;
+                shh[r] = (h.w & 0x0F0F0F0Fu) | ((h.y >> 2) & 0x30303030u);
+                mh[r]  = ((h.w >> 4) & 0x0F0F0F0Fu) | ((h.z >> 2) & 0x30303030u);
+            }
+
+            [[dont_unroll]] for (uint i = 0; i < 4u; ++i) {
+                uvec4 q0[R], q1[R]; float s0[R], s1[R], n0[R], n1[R];
+                const uint sh = 16u * (i & 1u);
+                [[unroll]] for (uint r = 0; r < R; ++r) {
+                    q0[r] = a4[ub[r] + (1u + 2u * i) * 64u];
+                    q1[r] = a4[ub[r] + (2u + 2u * i) * 64u];
+                    const uint scw = i < 2u ? sl[r] : shh[r];
+                    const uint mw  = i < 2u ? ml[r] : mh[r];
+                    s0[r] = dm[r].x * float((scw >> sh) & 0xFFu);
+                    s1[r] = dm[r].x * float((scw >> (sh + 8u)) & 0xFFu);
+                    n0[r] = -dm[r].y * float((mw >> sh) & 0xFFu);
+                    n1[r] = -dm[r].y * float((mw >> (sh + 8u)) & 0xFFu);
+                }
+                [[unroll]] for (uint t = 0; t < 8u; ++t) {
+                    vec4 wl[R], wh[R];
+                    [[unroll]] for (uint r = 0; r < R; ++r) {
+                        const uint wq = t < 4u ? q0[r][t] : q1[r][t - 4u];
+                        const uint lo = wq & 0x0F0F0F0Fu;
+                        const uint hi = (wq >> 4) & 0x0F0F0F0Fu;
+                        wl[r] = fma(vec4(float(lo & 0xFFu), float((lo >> 8) & 0xFFu), float((lo >> 16) & 0xFFu), float(lo >> 24)), vec4(s0[r]), vec4(n0[r]));
+                        wh[r] = fma(vec4(float(hi & 0xFFu), float((hi >> 8) & 0xFFu), float((hi >> 16) & 0xFFu), float(hi >> 24)), vec4(s1[r]), vec4(n1[r]));
+                    }
+                    [[unroll]] for (uint c = 0; c < NCOLS; ++c) {
+                        const vec4 xl = xt[c * 64u + 16u * i + t];         // inputs 64i + 4t .. +3
+                        const vec4 xh = xt[c * 64u + 16u * i + 8u + t];    // inputs 64i + 32 + 4t ..
+                        [[unroll]] for (uint r = 0; r < R; ++r)
+                            acc[r][c] = fma(xh.w, wh[r].w, fma(xh.z, wh[r].z, fma(xh.y, wh[r].y, fma(xh.x, wh[r].x,
+                                        fma(xl.w, wl[r].w, fma(xl.z, wl[r].z, fma(xl.y, wl[r].y, fma(xl.x, wl[r].x, acc[r][c]))))))));
+                    }
+                }
+            }
+        }
+
+        [[unroll]] for (uint r = 0; r < R; ++r) {
+            const uint row = rbs[r] * 64u + lane;
+            [[unroll]] for (uint c = 0; c < NCOLS; ++c)
+                if (row < p.m && col_ok(col0 + c)) y[col_y(col0 + c) + row] = acc[r][c];
+        }
+    }
+}

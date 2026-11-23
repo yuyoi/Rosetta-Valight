@@ -1,0 +1,58 @@
+#version 450
+// Valight: reorder ggml IQ3_S blocks (110 B: d 0, qs 2, qh 66, signs 74, scales 106) into Valight's layout, on the GPU.
+// Per (64-row band, superblock) chunk of 64 x 110 B = 440 units of 16 B: qs as 4 pieces of 16 B per row side by side
+// (units 0-255), the "hi stream" dwords 0-7 as 2 pieces (256-383), hi dwords 8-9 as 8 B per row (384-415), scales 4 B
+// per row (416-431), d 2 B per row (432-439). Hi stream: per 4-weight group g (0..63) the 5 bits
+// qh-bit | signs4 << 1 at bit 5g (320 bits). Works on a range of whole bands: src = a copy in ggml order, dst = the
+// same range in place. Each thread writes one 16-byte unit (8 x 16-bit); source reads go through 32-bit words.
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) restrict readonly buffer S { uint s32[]; };    // ggml order
+layout(std430, binding = 1) restrict writeonly buffer D { uvec4 d4[]; };   // Valight order
+
+layout(push_constant) uniform PC {
+    uint nsb;      // superblocks per row
+    uint blk16;    // block size in 16-bit units: 55
+    uint np;       // (unused here)
+    uint tail16;   // (unused here)
+    uint nunits;   // 16-byte dst units in this range
+} p;
+
+uint rd16(uint i) { return (s32[i >> 1] >> ((i & 1u) * 16u)) & 0xFFFFu; }
+uint rd8(uint b)  { return (s32[b >> 2] >> ((b & 3u) * 8u)) & 0xFFu; }
+
+// 16-bit half-word h (0..19) of the hi stream of the block starting at byte `base`
+uint hi16(uint base, uint h) {
+    uint r = 0u;
+    const uint g0 = (16u * h) / 5u, g1 = min((16u * h + 15u) / 5u, 63u);
+    for (uint g = g0; g <= g1; ++g) {
+        const uint ib = g / 8u, k = g % 8u;
+        const uint v = ((rd8(base + 66u + ib) >> k) & 1u) | (((rd8(base + 74u + 4u * ib + k / 2u) >> (4u * (k & 1u))) & 15u) << 1);
+        const int sh = int(5u * g) - int(16u * h);
+        r |= sh >= 0 ? (v << uint(sh)) : (v >> uint(-sh));
+    }
+    return r & 0xFFFFu;
+}
+
+void main() {
+    const uint u = gl_GlobalInvocationID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x * 256u;
+    if (u >= p.nunits) return;
+    const uint cs = 64u * 55u;                 // 16-bit units per chunk (3520)
+    const uint e0 = u * 8u;
+    const uint chunk = e0 / cs, w0 = e0 % cs;
+    const uint rb = chunk / p.nsb, sb = chunk % p.nsb;
+    uint v[8];
+    [[unroll]] for (uint j = 0; j < 8; ++j) {
+        const uint w = w0 + j;
+        uint r, o = 0u, h = 99u;
+        if (w < 2048u)      { const uint q = w >> 3; r = q & 63u; o = 1u + 8u * (q >> 6) + (w & 7u); }   // qs
+        else if (w < 3072u) { const uint t = w - 2048u, q = t >> 3; r = q & 63u; h = 8u * (q >> 6) + (t & 7u); }   // hi 0-7
+        else if (w < 3328u) { const uint t = w - 3072u; r = t >> 2; h = 16u + (t & 3u); }                // hi 8-9
+        else if (w < 3456u) { const uint t = w - 3328u; r = t >> 1; o = 53u + (t & 1u); }                // scales
+        else                { r = w - 3456u; o = 0u; }                                                   // d
+        const uint blk16 = ((rb * 64u + r) * p.nsb + sb) * 55u;
+        v[j] = h < 20u ? hi16(2u * blk16, h) : rd16(blk16 + o);
+    }
+    d4[u] = uvec4(v[0] | (v[1] << 16), v[2] | (v[3] << 16), v[4] | (v[5] << 16), v[6] | (v[7] << 16));
+}

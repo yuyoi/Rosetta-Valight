@@ -1,0 +1,125 @@
+#version 450
+// Valight int8 GEMM prototype, q4_K weights x int8 tokens ("the 2-for-1 integer trick").
+//  - tokens are quantized per 32-value block: x = dx * xq, xq in [-127, 127], stored as x' = xq + 128 (0..255).
+//    Two tokens share one 32-bit value: x'_even | x'_odd << 16 ("pair"), buffer xp[pair][k].
+//  - one ROW per lane, the wave's 64 lanes on the same superblock -> each pair value is wave-uniform -> scalar
+//    loads; the "& 0x00FF00FF" that lets the compiler prove the value fits 24 bits runs on the scalar unit (free).
+//  - per weight: q (4-bit) x pair = two multiply-adds in ONE full-rate v_mad_u32_u24. 16-bit fields hold 16 terms
+//    (16 x 15 x 255 = 61,200 < 65,536), then the two fields are moved into 32-bit sums.
+//  - per 32-weight sub-block j and token t:  sum_l w_l x_l = dx * ( d*sc_j * (I - 128 * sum q) - dmin*m_j * sum xq )
+//    with I = sum q * x' (integer, exact), sum xq from the quantizer (xs[t][block] = (dx, sum xq)).
+//  - W waves split k (sb -> wave sb % W), partial sums meet in LDS (as in mv_q4k_rpl.comp).
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+layout(local_size_x_id = 3, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint R = 1;        // (unused, keeps the spec layout)
+layout(constant_id = 1) const uint NCOLS = 8;    // tokens per workgroup (even)
+layout(constant_id = 2) const uint W = 8;        // waves per workgroup
+layout(constant_id = 3) const uint WGS = 512;    // = 64 * W
+const uint NP = NCOLS / 2u;                      // token pairs
+
+#ifdef LLAMA_BINDINGS
+#define BIND_Y 3
+#else
+#define BIND_Y 3
+#endif
+
+layout(std430, binding = 0) restrict readonly buffer BA  { uvec4 a4[]; };   // interleaved q4_K
+layout(std430, binding = 1) restrict readonly buffer BXP { uint xp[]; };    // [pair][k] packed x'
+layout(std430, binding = 2) restrict readonly buffer BXS { vec2 xs[]; };    // [token][k/32] (dx, sum xq)
+layout(std430, binding = BIND_Y) restrict writeonly buffer BY { float y[]; };
+
+layout(push_constant) uniform PC { uint m, k, xstride, ystride, n; } p;
+
+shared float red[NCOLS * W * 64];
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint w    = gl_SubgroupID;
+    const uint rb   = gl_WorkGroupID.x;
+    const uint row  = rb * 64u + lane;
+    const uint nsb  = p.k / 256u;
+    const uint nj   = p.k / 32u;
+    const uint col0 = gl_WorkGroupID.y * NCOLS;
+    const uint pair0 = col0 / 2u;
+
+    float acc[NCOLS];
+    [[unroll]] for (uint c = 0; c < NCOLS; ++c) acc[c] = 0.0;
+
+    for (uint sb = w; sb < nsb; sb += W) {
+        const uint ub = (rb * nsb + sb) * 9u * 64u + lane;
+        const uvec4 h = a4[ub];
+
+        const vec2 dm  = unpackHalf2x16(h.x);
+        const uint sl  = h.y & 0x3F3F3F3Fu;
+        const uint ml  = h.z & 0x3F3F3F3Fu;
+        const uint shh = (h.w & 0x0F0F0F0Fu) | ((h.y >> 2) & 0x30303030u);
+        const uint mh  = ((h.w >> 4) & 0x0F0F0F0Fu) | ((h.z >> 2) & 0x30303030u);
+        const vec4 dsl = dm.x * vec4(float(sl & 0xFFu), float((sl >> 8) & 0xFFu), float((sl >> 16) & 0xFFu), float(sl >> 24));
+        const vec4 dsh = dm.x * vec4(float(shh & 0xFFu), float((shh >> 8) & 0xFFu), float((shh >> 16) & 0xFFu), float(shh >> 24));
+        const vec4 dml = dm.y * vec4(float(ml & 0xFFu), float((ml >> 8) & 0xFFu), float((ml >> 16) & 0xFFu), float(ml >> 24));
+        const vec4 dmh = dm.y * vec4(float(mh & 0xFFu), float((mh >> 8) & 0xFFu), float((mh >> 16) & 0xFFu), float(mh >> 24));
+
+        [[unroll]] for (uint i = 0; i < 4; ++i) {           // sub-blocks 2i (low nibbles), 2i+1 (high nibbles)
+            uint ilo[NCOLS], ihi[NCOLS];
+            [[unroll]] for (uint c = 0; c < NCOLS; ++c) { ilo[c] = 0u; ihi[c] = 0u; }
+            uint sqlo = 0u, sqhi = 0u;                       // nibble sums, 4 bytes in parallel
+            const uvec4 qa = a4[ub + (1u + 2u * i) * 64u];   // this group's 32 bytes only (fewer live registers)
+            const uvec4 qb = a4[ub + (2u + 2u * i) * 64u];
+            [[unroll]] for (uint hh = 0; hh < 2; ++hh) {     // 16 weights per half: the 16-bit fields can't overflow
+                // the half's 16 low + 16 high nibbles, extracted once, used by every token pair
+                uint qvl[16], qvh[16];
+                [[unroll]] for (uint t4 = 0; t4 < 4; ++t4) {
+                    const uint wq = hh == 0u ? qa[t4] : qb[t4];
+                    const uint lo = wq & 0x0F0F0F0Fu;
+                    const uint hi = (wq >> 4) & 0x0F0F0F0Fu;
+                    sqlo += lo;
+                    sqhi += hi;
+                    [[unroll]] for (uint b = 0; b < 4; ++b) {
+                        qvl[4u * t4 + b] = (lo >> (8u * b)) & 0xFu;
+                        qvh[4u * t4 + b] = (hi >> (8u * b)) & 0xFu;
+                    }
+                }
+                const uint kbase = sb * 256u + 64u * i + 16u * hh;
+                // one token pair at a time: only its 32 scalar input values are live (no SGPR spills)
+                // low nibbles for every pair, then high nibbles: 16 live scalar inputs at a time
+                [[unroll]] for (uint pp = 0; pp < NP; ++pp) {
+                    uint alo = 0u;
+                    const uint xrow = (pair0 + pp) * p.k + kbase;
+                    [[unroll]] for (uint e = 0; e < 16; ++e) alo += qvl[e] * (xp[xrow + e] & 0x00FF00FFu);
+                    ilo[2u * pp] += alo & 0xFFFFu;  ilo[2u * pp + 1u] += alo >> 16;
+                }
+                [[unroll]] for (uint pp = 0; pp < NP; ++pp) {
+                    uint ahi = 0u;
+                    const uint xrow = (pair0 + pp) * p.k + kbase + 32u;
+                    [[unroll]] for (uint e = 0; e < 16; ++e) ahi += qvh[e] * (xp[xrow + e] & 0x00FF00FFu);
+                    ihi[2u * pp] += ahi & 0xFFFFu;  ihi[2u * pp + 1u] += ahi >> 16;
+                }
+            }
+            const int slo = int((sqlo & 0xFFu) + ((sqlo >> 8) & 0xFFu) + ((sqlo >> 16) & 0xFFu) + (sqlo >> 24));
+            const int shi = int((sqhi & 0xFFu) + ((sqhi >> 8) & 0xFFu) + ((sqhi >> 16) & 0xFFu) + (sqhi >> 24));
+            const float s0 = i == 0u ? dsl.x : i == 1u ? dsl.z : i == 2u ? dsh.x : dsh.z;
+            const float s1 = i == 0u ? dsl.y : i == 1u ? dsl.w : i == 2u ? dsh.y : dsh.w;
+            const float n0 = i == 0u ? dml.x : i == 1u ? dml.z : i == 2u ? dmh.x : dmh.z;
+            const float n1 = i == 0u ? dml.y : i == 1u ? dml.w : i == 2u ? dmh.y : dmh.w;
+            [[unroll]] for (uint c = 0; c < NCOLS; ++c) {
+                const uint xb = min(col0 + c, p.n - 1u) * nj + sb * 8u + 2u * i;
+                const vec2 xa = xs[xb], xbv = xs[xb + 1u];
+                acc[c] += xa.x  * (s0 * float(int(ilo[c]) - 128 * slo) - n0 * xa.y)
+                        + xbv.x * (s1 * float(int(ihi[c]) - 128 * shi) - n1 * xbv.y);
+            }
+        }
+    }
+
+    [[unroll]] for (uint c = 0; c < NCOLS; ++c) red[(c * W + w) * 64u + lane] = acc[c];
+    barrier();
+    if (w == 0u) {
+        [[unroll]] for (uint c = 0; c < NCOLS; ++c) {
+            float s = 0.0;
+            [[unroll]] for (uint v = 0; v < W; ++v) s += red[(c * W + v) * 64u + lane];
+            if (row < p.m && col0 + c < p.n) y[(col0 + c) * p.ystride + row] = s;
+        }
+    }
+}

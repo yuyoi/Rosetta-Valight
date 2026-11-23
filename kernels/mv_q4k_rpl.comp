@@ -1,0 +1,153 @@
+#version 450
+// Valight matvec ("row per lane"), q4_K: y[col][row] = sum_k A[row][k] * x[col][k], x/y f32.
+// GCN plan:
+//  - one ROW per lane, all 64 lanes of a wave on the SAME superblock -> the input vector x is wave-uniform and is
+//    fetched by the scalar unit (SMEM) straight into SGPRs; v_mac takes it as the scalar operand. No vector loads for x.
+//  - weights in Valight's interleaved layout: for each block of 64 rows and each superblock, the 9 x 16-byte pieces of
+//    the 64 rows lie side by side -> every weight load instruction is one contiguous 1 KB read (fully coalesced).
+//    Same bytes as ggml q4_K, only reordered (valight_repack.comp, once). -DGGML_LAYOUT reads plain ggml (slow).
+//  - 6-bit scales decoded once per row per superblock (all 8 at once, SWAR), the same code in every lane.
+//  - min term: per-32 sums of x, from xsum.comp (binding 2) or, with -DXSUM_IN_KERNEL, made by the wave itself.
+//  - W waves per workgroup split k (superblock sb goes to wave sb % W); partial sums meet in LDS at the end.
+//  - tokens: NCOLS per workgroup, workgroup row y = column chunk (llama.cpp sends n > 8 as chunks of 8).
+// -DLLAMA_BINDINGS: A = 0, x = 1, y = 2 (llama.cpp's layout); otherwise y = 3 (harness).
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x_id = 3, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint R = 1;        // (unused, keeps the spec layout)
+layout(constant_id = 1) const uint NCOLS = 1;    // tokens per workgroup
+layout(constant_id = 2) const uint W = 8;        // waves per workgroup
+layout(constant_id = 3) const uint WGS = 512;    // = 64 * W
+
+#ifdef LLAMA_BINDINGS
+#define BIND_Y 2
+#else
+#define BIND_Y 3
+#endif
+
+layout(std430, binding = 0) restrict readonly buffer BA { uvec4 a4[]; };   // q4_K (interleaved unless GGML_LAYOUT)
+layout(std430, binding = 1) restrict readonly buffer BX { vec4 x4[]; };
+#ifndef XSUM_IN_KERNEL
+layout(std430, binding = 2) restrict readonly buffer BS { vec4 xs4[]; };   // per-32 sums of x
+#endif
+layout(std430, binding = BIND_Y) restrict writeonly buffer BY { float y[]; };
+
+#ifdef MUL_MAT_ID
+// MoE (ggml MUL_MAT_ID), few tokens: one workgroup row (y) per (token, expert slot) pair, NCOLS = 1.
+// A = [k, m, n_expert] (each expert = m/64 whole bands of the interleaved layout), x = [k, ne11, tokens],
+// ids = [n_used, tokens] (int, -1 = skip), y = [m, n_used, tokens]. Strides in elements.
+layout(push_constant) uniform PC { uint m, k, xstride, ystride, n, nused, ne11, bs1, bs2, ds1, ds2, istride; } p;
+layout(std430, binding = 3) restrict readonly buffer BI { int ids[]; };
+#else
+layout(push_constant) uniform PC { uint m, k, xstride, ystride, n; } p;
+#endif
+
+shared float red[NCOLS * W * 64];
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint w    = gl_SubgroupID;
+    const uint nsb  = p.k / 256u;
+    const uint nj   = p.k / 32u;
+#ifdef MUL_MAT_ID
+    const uint pair = gl_WorkGroupID.y;
+    const uint tok  = pair / p.nused, slot = pair % p.nused;
+    const int  ex   = ids[tok * p.istride + slot];
+    const uint rb   = uint(max(ex, 0)) * (p.m / 64u) + gl_WorkGroupID.x;   // row block inside the 3D tensor
+    const uint row  = gl_WorkGroupID.x * 64u + lane;                         // row inside the expert
+    const uint col0 = 0u;
+    uint xcol[NCOLS];
+    [[unroll]] for (uint c = 0; c < NCOLS; ++c) xcol[c] = (slot % p.ne11) * p.bs1 + tok * p.bs2;
+#else
+    const uint rb   = gl_WorkGroupID.x;          // block of 64 rows
+    const uint row  = rb * 64u + lane;
+    const uint col0 = gl_WorkGroupID.y * NCOLS;  // first token of this workgroup
+
+    uint xcol[NCOLS];                            // element offset of each token's x (clamped past the end)
+    [[unroll]] for (uint c = 0; c < NCOLS; ++c) xcol[c] = min(col0 + c, p.n - 1u) * p.xstride;
+#endif
+
+    float acc[NCOLS];
+    [[unroll]] for (uint c = 0; c < NCOLS; ++c) acc[c] = 0.0;
+
+    for (uint sb = w; sb < nsb; sb += W) {       // sb is the same for the whole wave
+#ifdef GGML_LAYOUT
+        // plain ggml layout: this lane's row, 9 x 16 B in a row (lanes 144*nsb bytes apart: not coalesced)
+        const uint ub = (min(row, p.m - 1u) * nsb + sb) * 9u;
+        const uvec4 h = a4[ub];
+        uvec4 q[8];
+        [[unroll]] for (uint j = 0; j < 8; ++j) q[j] = a4[ub + 1u + j];
+#else
+        const uint ub = (rb * nsb + sb) * 9u * 64u + lane;
+        const uvec4 h = a4[ub];
+        uvec4 q[8];
+        [[unroll]] for (uint j = 0; j < 8; ++j) q[j] = a4[ub + (1u + j) * 64u];
+#endif
+
+        // all 8 scales + mins of this row's superblock, 4 at a time
+        const vec2 dm  = unpackHalf2x16(h.x);
+        const uint sl  = h.y & 0x3F3F3F3Fu;                                  // sc 0..3
+        const uint ml  = h.z & 0x3F3F3F3Fu;                                  // m  0..3
+        const uint shh = (h.w & 0x0F0F0F0Fu) | ((h.y >> 2) & 0x30303030u);   // sc 4..7
+        const uint mh  = ((h.w >> 4) & 0x0F0F0F0Fu) | ((h.z >> 2) & 0x30303030u); // m 4..7
+        const vec4 dsl = dm.x * vec4(float(sl & 0xFFu), float((sl >> 8) & 0xFFu), float((sl >> 16) & 0xFFu), float(sl >> 24));
+        const vec4 dsh = dm.x * vec4(float(shh & 0xFFu), float((shh >> 8) & 0xFFu), float((shh >> 16) & 0xFFu), float(shh >> 24));
+        const vec4 dml = dm.y * vec4(float(ml & 0xFFu), float((ml >> 8) & 0xFFu), float((ml >> 16) & 0xFFu), float(ml >> 24));
+        const vec4 dmh = dm.y * vec4(float(mh & 0xFFu), float((mh >> 8) & 0xFFu), float((mh >> 16) & 0xFFu), float(mh >> 24));
+
+        [[unroll]] for (uint c = 0; c < NCOLS; ++c) {   // min term: - sum_j dmin*m_j * xsum_j
+#ifdef XSUM_IN_KERNEL
+            // the wave sums this superblock's 256 inputs itself: lane l adds x[4l..4l+3], clusters of 8 lanes = one
+            // 32-weight sub-block, then 8 broadcasts (readlane -> SGPR). No pre-pass dispatch, no xs buffer.
+            const vec4 xv = x4[(xcol[c] + sb * 256u) / 4u + lane];
+            const float v = subgroupClusteredAdd((xv.x + xv.y) + (xv.z + xv.w), 8);
+            const vec4 xa = vec4(subgroupBroadcast(v, 0), subgroupBroadcast(v, 8), subgroupBroadcast(v, 16), subgroupBroadcast(v, 24));
+            const vec4 xb = vec4(subgroupBroadcast(v, 32), subgroupBroadcast(v, 40), subgroupBroadcast(v, 48), subgroupBroadcast(v, 56));
+#else
+            const uint sbase = (min(col0 + c, p.n - 1u) * nj + sb * 8u) / 4u;
+            const vec4 xa = xs4[sbase], xb = xs4[sbase + 1u];
+#endif
+            acc[c] -= dot(dml, xa) + dot(dmh, xb);
+        }
+
+        [[unroll]] for (uint i = 0; i < 4; ++i) {       // 64-weight group i: sub-blocks 2i (low nibbles), 2i+1 (high)
+            float slo[NCOLS], shi[NCOLS];
+            [[unroll]] for (uint c = 0; c < NCOLS; ++c) { slo[c] = 0.0; shi[c] = 0.0; }
+            [[unroll]] for (uint t = 0; t < 8; ++t) {
+                const uint wq = q[2u * i + t / 4u][t % 4u];
+                const uint lo = wq & 0x0F0F0F0Fu;
+                const uint hi = (wq >> 4) & 0x0F0F0F0Fu;
+                const vec4 fl = vec4(float(lo & 0xFFu), float((lo >> 8) & 0xFFu), float((lo >> 16) & 0xFFu), float(lo >> 24));
+                const vec4 fh = vec4(float(hi & 0xFFu), float((hi >> 8) & 0xFFu), float((hi >> 16) & 0xFFu), float(hi >> 24));
+                [[unroll]] for (uint c = 0; c < NCOLS; ++c) {
+                    const uint xb = (xcol[c] + sb * 256u + 64u * i + 4u * t) / 4u;
+                    const vec4 xl = x4[xb], xh = x4[xb + 8u];
+                    slo[c] = fma(xl.w, fl.w, fma(xl.z, fl.z, fma(xl.y, fl.y, fma(xl.x, fl.x, slo[c]))));
+                    shi[c] = fma(xh.w, fh.w, fma(xh.z, fh.z, fma(xh.y, fh.y, fma(xh.x, fh.x, shi[c]))));
+                }
+            }
+            const float s0 = i == 0u ? dsl.x : i == 1u ? dsl.z : i == 2u ? dsh.x : dsh.z;
+            const float s1 = i == 0u ? dsl.y : i == 1u ? dsl.w : i == 2u ? dsh.y : dsh.w;
+            [[unroll]] for (uint c = 0; c < NCOLS; ++c) acc[c] = fma(s0, slo[c], fma(s1, shi[c], acc[c]));
+        }
+    }
+
+    [[unroll]] for (uint c = 0; c < NCOLS; ++c) red[(c * W + w) * 64u + lane] = acc[c];
+    barrier();
+    if (w == 0u) {
+        [[unroll]] for (uint c = 0; c < NCOLS; ++c) {
+            float s = 0.0;
+            [[unroll]] for (uint v = 0; v < W; ++v) s += red[(c * W + v) * 64u + lane];
+#ifdef MUL_MAT_ID
+            if (row < p.m) y[slot * p.ds1 + tok * p.ds2 + row] = ex < 0 ? 0.0 : s;
+#else
+            if (row < p.m && col0 + c < p.n) y[(col0 + c) * p.ystride + row] = s;
+#endif
+        }
+    }
+}

@@ -1,0 +1,94 @@
+#version 450
+// Valight GEMM v2, q4_K x f32 (prompts, big batches; later training).
+// v1 (mm_q4k_rpl.comp) fed x through the scalar unit: at 16 tokens that is 16 KB of x per 256-weight step, and the
+// 16 KB scalar cache (shared by 4 CUs) thrashed. v2 stages each x tile in LDS ONCE per workgroup; W waves (64 rows
+// each, row per lane) all read it with broadcast loads (every lane the same address: no bank conflicts).
+//  - workgroup = W waves = 64*W rows x NCOLS tokens; all waves walk k together (one superblock per step)
+//  - weights: Valight interleaved layout (1 KB coalesced loads); each weight dequantized once to a float register
+//    (w = d*sc*q - dmin*m), then one FMA per token
+//  - no k-split, no reduction: each lane writes its NCOLS results
+// -DLLAMA_BINDINGS: A = 0, x = 1, y = 2 (llama.cpp); otherwise y = 3 (harness).
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+layout(local_size_x_id = 3, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint R = 1;        // (unused, keeps the spec layout)
+layout(constant_id = 1) const uint NCOLS = 16;   // tokens per workgroup
+layout(constant_id = 2) const uint W = 4;        // waves per workgroup = 64*W rows
+layout(constant_id = 3) const uint WGS = 256;    // = 64 * W
+
+#ifdef LLAMA_BINDINGS
+#define BIND_Y 2
+#else
+#define BIND_Y 3
+#endif
+
+layout(std430, binding = 0) restrict readonly buffer BA { uvec4 a4[]; };   // interleaved q4_K
+layout(std430, binding = 1) restrict readonly buffer BX { vec4 x4[]; };
+layout(std430, binding = BIND_Y) restrict writeonly buffer BY { float y[]; };
+
+layout(push_constant) uniform PC { uint m, k, xstride, ystride, n; } p;
+
+shared vec4 xt[NCOLS * 64];                      // x tile: NCOLS tokens x 256 inputs
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint w    = gl_SubgroupID;
+    const uint tid  = gl_LocalInvocationIndex;
+    const uint rb   = gl_WorkGroupID.x * W + w;  // this wave's block of 64 rows
+    const uint row  = rb * 64u + lane;
+    const uint nrb  = (p.m + 63u) / 64u;
+    const uint rbc  = min(rb, nrb - 1u);         // waves past the end still help stage x
+    const uint nsb  = p.k / 256u;
+    const uint col0 = gl_WorkGroupID.y * NCOLS;
+
+    float acc[NCOLS];
+    [[unroll]] for (uint c = 0; c < NCOLS; ++c) acc[c] = 0.0;
+
+    for (uint sb = 0; sb < nsb; ++sb) {
+        barrier();                               // everyone is done with the previous tile
+        [[unroll]] for (uint u = 0; u < (NCOLS * 64u) / WGS; ++u) {
+            const uint idx = tid + u * WGS;
+            const uint c = idx / 64u, j = idx % 64u;
+            xt[idx] = x4[(min(col0 + c, p.n - 1u) * p.xstride + sb * 256u) / 4u + j];
+        }
+        barrier();
+
+        const uint ub = (rbc * nsb + sb) * 576u + lane;          // 9 pieces x 64 rows
+        const uvec4 h = a4[ub];
+        const vec2 dm  = unpackHalf2x16(h.x);
+        const uint sl  = h.y & 0x3F3F3F3Fu;
+        const uint ml  = h.z & 0x3F3F3F3Fu;
+        const uint shh = (h.w & 0x0F0F0F0Fu) | ((h.y >> 2) & 0x30303030u);
+        const uint mh  = ((h.w >> 4) & 0x0F0F0F0Fu) | ((h.z >> 2) & 0x30303030u);
+
+        [[dont_unroll]] for (uint i = 0; i < 4u; ++i) {
+            const uvec4 q0 = a4[ub + (1u + 2u * i) * 64u];
+            const uvec4 q1 = a4[ub + (2u + 2u * i) * 64u];
+            const uint scw = i < 2u ? sl : shh;
+            const uint mw  = i < 2u ? ml : mh;
+            const uint sh  = 16u * (i & 1u);
+            const float s0 = dm.x * float((scw >> sh) & 0xFFu);
+            const float s1 = dm.x * float((scw >> (sh + 8u)) & 0xFFu);
+            const float n0 = -dm.y * float((mw >> sh) & 0xFFu);
+            const float n1 = -dm.y * float((mw >> (sh + 8u)) & 0xFFu);
+            [[unroll]] for (uint t = 0; t < 8u; ++t) {
+                const uint wq = t < 4u ? q0[t] : q1[t - 4u];
+                const uint lo = wq & 0x0F0F0F0Fu;
+                const uint hi = (wq >> 4) & 0x0F0F0F0Fu;
+                const vec4 wl = fma(vec4(float(lo & 0xFFu), float((lo >> 8) & 0xFFu), float((lo >> 16) & 0xFFu), float(lo >> 24)), vec4(s0), vec4(n0));
+                const vec4 wh = fma(vec4(float(hi & 0xFFu), float((hi >> 8) & 0xFFu), float((hi >> 16) & 0xFFu), float(hi >> 24)), vec4(s1), vec4(n1));
+                [[unroll]] for (uint c = 0; c < NCOLS; ++c) {
+                    const vec4 xl = xt[c * 64u + 16u * i + t];         // inputs 64i + 4t .. +3
+                    const vec4 xh = xt[c * 64u + 16u * i + 8u + t];    // inputs 64i + 32 + 4t ..
+                    acc[c] = fma(xh.w, wh.w, fma(xh.z, wh.z, fma(xh.y, wh.y, fma(xh.x, wh.x,
+                             fma(xl.w, wl.w, fma(xl.z, wl.z, fma(xl.y, wl.y, fma(xl.x, wl.x, acc[c]))))))));
+                }
+            }
+        }
+    }
+
+    [[unroll]] for (uint c = 0; c < NCOLS; ++c)
+        if (row < p.m && col0 + c < p.n) y[(col0 + c) * p.ystride + row] = acc[c];
+}

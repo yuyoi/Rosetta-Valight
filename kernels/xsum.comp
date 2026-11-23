@@ -1,0 +1,24 @@
+#version 450
+// Valight: sums of the input vector(s) over groups of G weights, xs[c][j] = sum_{l<G} x[c][G*j + l].
+// G = 32 feeds the q4_K min term (dmin * m_j * xs_j); G = 16 feeds q6_K's "-32" offset (sc_j * 32 * xs_j).
+// One per token per input vector: q/k/v share one, gate/up share one.
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint G = 32;
+
+layout(std430, binding = 1) readonly buffer BX { vec4 x4[]; };
+layout(std430, binding = 2) writeonly buffer BS { float xs[]; };
+
+layout(push_constant) uniform PC { uint m, k, xstride, ystride, n; } p;
+
+void main() {
+    const uint id = gl_GlobalInvocationID.x;
+    const uint nj = p.k / G;
+    if (id >= nj * p.n) return;
+    const uint c = id / nj, j = id % nj;
+    const uint b = (c * p.xstride + G * j) / 4u;
+    vec4 s = vec4(0.0);
+    [[unroll]] for (uint e = 0; e < G / 4u; ++e) s += x4[b + e];
+    xs[c * nj + j] = (s.x + s.y) + (s.z + s.w);
+}

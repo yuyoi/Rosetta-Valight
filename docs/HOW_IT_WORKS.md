@@ -1,0 +1,64 @@
+# How Valight works
+
+## The card
+
+Polaris (GCN 4, `gfx803`) under Mesa RADV/ACO:
+
+- **wave64**, 64 KB of LDS per compute unit, a **scalar unit** that loads wave-uniform data into SGPRs for free.
+- **No fp16 maths** through RADV (everything is f32), **no integer dot products** (no dp4a), **no tensor cores**.
+- But **full-rate 24-bit integer multiply-add** (`v_mad_u32_u24`), and lots of memory bandwidth: ~269 GB/s on mining cards with the VBIOS memory overclock.
+
+Chat (1 token at a time) is memory-bound: the job is to read the weights once, at full speed, and keep the maths cheap enough to hide under the reads. Prompts (many tokens) are compute-bound: the job is to reuse each weight for as many tokens as possible.
+
+## 1. Matvec: one row per lane, weights reordered once
+
+Stock llama.cpp gives each superblock of a q4_K row to a few lanes, so neighbouring lanes read scattered addresses. Valight gives **each lane one whole row** and, once at load time, **reorders the weights on the GPU** so that 64 rows' 16-byte pieces sit side by side. A wave then reads 64 × 16 contiguous bytes per load: perfect coalescing, every byte used.
+
+- The input vector is the same for every lane, so it goes through the **scalar unit** (SGPR loads, no VGPR cost, no LDS).
+- q4_K's `min` term needs per-32 sums of the input; they're computed in the kernel (`XSUM_IN_KERNEL`) instead of a pre-pass.
+- Up to 8 tokens per dispatch (one specialization per token count), so 2-8 tokens cost little more than 1.
+- The reorder runs in place on the GPU through a 16 MB scratch buffer (`valight_repack.comp`), so loading stays fast.
+
+Result: 1.27-1.38x stock at 1 token for q4_K, 1.48x for q6_K (242 GB/s on the 511 MB output layer), about 2x at 4 tokens.
+
+## 2. GEMM for prompts: three tries
+
+| Try | Idea | 512 tokens, q4_K 4096×14336 | Why it stopped |
+|---|---|---|---|
+| stock | llama.cpp `mul_mm` | 22.9 ms (2.63 TFLOPS) | |
+| v1 | row per lane, input via the scalar unit, 16 tokens per pass | 31 ms | 16 KB input tile through a 16 KB scalar cache shared by 4 CUs: thrash |
+| v2 | input tile in LDS | 27.8 ms | LDS hands every lane its own copy: ~256 B/clk needed vs ~128 B/clk |
+| **v3** | v2 + **2 rows per lane** (each input read feeds 2 FMAs) | **19.6 ms (3.07 TFLOPS, 67 % of peak)** | 128 VGPRs, 2 waves/SIMD |
+
+The hook uses the matvec up to 47 tokens (chunks of 8) and the GEMM from 48.
+
+## 3. The int8 "2-for-1" trick
+
+Polaris has no int8 dot product, but it has a full-rate 24-bit multiply-add. Put **two tokens' 8-bit inputs in one 32-bit value** (two 16-bit fields), multiply by a 4-bit weight, and one instruction does two multiply-adds. Fields are flushed every 16 terms so they never overflow.
+
+- ACO only emits `v_mad_u32_u24` when both operands are provably below 2^24; an unbounded load becomes a quarter-rate `v_mul_lo_u32`. The inputs go through the scalar unit, where the bounding mask is free.
+- Tokens are quantized per 32 values on the GPU (`quant_x.comp`); low and high nibbles run in separate passes to keep scalar registers from spilling.
+- Result: the q4_K op at 512 tokens is 1.47x stock, perplexity moves by +0.04 % (8-bit inputs).
+
+## 4. MoE (`MUL_MAT_ID`)
+
+The same kernels run per expert. Busy experts used to leave most of the card idle, so several workgroups now share one expert's tokens. A bug on the way is worth knowing: building each expert's token list with LDS atomics gave a different order in every workgroup, so some tokens ran twice and others never. Perplexity caught it (11,651 instead of 11.06). The fix is a stable compaction (wave ballot + per-wave totals).
+
+## 5. IQ3_S and the ghost table
+
+IQ3_S stores 4 weights as a 9-bit index into a 512-entry codebook of odd magnitudes 1..15, plus 4 sign bits, a 4-bit scale per 32 and a half-float per 256: 110 bytes per 256 weights against q4_K's 144.
+
+The "ghost math" decode: a **32 KB table in LDS** holds, for every combination of index and 4 signs, the 4 signed values as bytes `16 + sign·g`. The magnitudes are odd, and for odd `g` in 1..15, `16 − g == g XOR 0x0E` and `16 + g == g XOR 0x10`, so the whole table is the codebook XOR one constant per sign pattern: built in a few microseconds at kernel start. One LDS read gives 4 weights; the `+16` comes off per 32 weights through the input sum.
+
+The surprise: the LDS read was **not** the bottleneck. Building the 13-bit table address was (7 ops per 4 weights). Valight's IQ3_S layout re-packs the same 110 bytes so each group's upper index bits and signs sit in one dense 5-bit stream: one bitfield extract. 144 → 126 µs on a 4096×14336 matrix, against 217 µs stock.
+
+## Dead ends (so you don't repeat them)
+
+- **ggml's own layout with row-per-lane:** correct but slow, every input load hits too many cache lines.
+- **4 rows per lane in the GEMM:** 256 VGPRs, slower than 2.
+- **int8 for IQ3_S:** the per-row sum of decoded weights costs what the trick saves.
+- **Two processes on one card** (a compute job + a memory job, hoping they overlap): the driver runs them in turn; 5 % saved.
+
+## Credits
+
+The ghost-table idea came from yuyoi's "ghost math" (a hidden layer of maths under the memory wait) and the Roland D-50 / U-110 companding trick, mapped onto IQ3's non-linear levels.

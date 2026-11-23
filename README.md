@@ -1,0 +1,98 @@
+# Rosetta Valight: fast LLM kernels for old mining cards
+
+**Valight** makes llama.cpp run much faster on **RX 470 / 480 / 570 / 580 (Polaris)** cards, the 8 GB mining cards that fill second-hand markets for next to nothing. It's a set of Vulkan compute kernels and a small hook into llama.cpp's Vulkan backend. Same model files and same answers, just more tokens per second.
+
+> **Status: works on real hardware.** Tested on Sapphire RX 470 8 GB mining cards (no display outputs) in a six-card rig, Linux + Mesa RADV. Perplexity matches stock llama.cpp to 4 decimals. Only the RX 470 is tested so far; the other Polaris cards use the same chip family and should behave the same.
+
+## Why mining cards
+
+Ethereum mining was limited by memory bandwidth. So is LLM chat: every new token reads the whole model once. Mining rigs were bought and tuned for exactly the resource chat needs, and now they sell as e-waste because gamers don't want them (no outputs, old architecture) and AI buyers skip them (no tensor cores, and stock software only used about half their bandwidth).
+
+Valight fills that gap: one RX 470 gets to about **70 % of an RTX 3060's chat speed** (against public 3060 numbers), close to the 75 % its memory bandwidth allows. Four of them run a 35B MoE model within about 10 % of two RTX 3060s.
+
+## Numbers (one RX 470 8 GB, Qwen3-8B, same binary: stock vs Valight)
+
+| Qwen3-8B Q4_K_M | Stock llama.cpp | **Valight** | Change |
+|---|---|---|---|
+| Chat (tg128) | 27.3 t/s | **33.0 t/s** | +21 % |
+| Prompt (pp512) | 179 t/s | **232 t/s** | +30 % |
+| 8 chats at once (generation) | 48 t/s | **97 t/s** | 2.0x |
+| 16 chats at once | 46 t/s | **109 t/s** | 2.4x |
+| Perplexity, chat path / prompt path | 8.9926 / 9.3570 | 8.9926 / 9.3611 | identical / +0.04 % (int8 prompts) |
+
+| Qwen3.6-35B-A3B MoE Q4_K, split over 4 cards | Stock | **Valight** | Change |
+|---|---|---|---|
+| Chat (tg128) | 26.7 t/s | **30.1 t/s** | +12 % |
+| Prompt (pp512) | 215 t/s | **249 t/s** | +16 % |
+| Perplexity | 6.0124 | 6.0058 | same |
+
+| Qwen3-8B IQ3_S (3-bit, 30 % smaller) | Stock | **Valight** | Change |
+|---|---|---|---|
+| Chat (tg128) | 27.3 t/s | **36-38 t/s** | +33-40 % |
+| Prompt (pp512) | 180 t/s | 184 t/s | +2 % |
+| 8 chats at once | 49 t/s | **100 t/s** | 2.0x |
+| Perplexity | 17.68 | 17.70 | same |
+
+(That IQ3_S file was requantized from Q4_K_M without an importance matrix, hence the high perplexity. Use an imatrix IQ3 file, which scores about the same as Q4_K_M; the kernels don't care.)
+
+Smaller MoE (OLMoE-1B-7B, one card): prompts +21 %, chat +8 %, 16 chats at once 2.2x. Full tables, caveats and the 3060 comparison: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+**Where it does not help:** prompt reading is still about 6-8x slower than an RTX 3060 (Polaris has no tensor cores and no fp16 maths), and 8 GB per card limits single-card models to about 8B. Bigger models split across cards the usual llama.cpp way.
+
+## What's inside
+
+| Kernel | Does | Gain on its own |
+|---|---|---|
+| `mv_q4k_rpl`, `mv_q6k_rpl` | 1-8 token matvec, one row per lane, weights reordered once at load | 1.3-1.5x stock at 1 token, ~2x at 4 |
+| `mm3_q4k_rpl`, `mm3_q6k_rpl` | GEMM for prompts, 2 rows per lane, input tile in LDS | +17 % / +19 % at 512 tokens |
+| `mmq_q4k` + `quant_x` | int8 GEMM: two 8-bit tokens per full-rate 24-bit multiply-add | 1.47x stock at 512 tokens |
+| MoE variants (`MUL_MAT_ID`) | the same kernels per expert, work split across workgroups | prompts +21 % |
+| `mv_iq3s_rpl` | IQ3_S matvec with a 32 KB "ghost table" in LDS | 1.72x stock IQ3_S, faster than q4_K |
+
+How each one works, and the dead ends: [docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md).
+
+## Use it
+
+You need Linux with Mesa RADV, `glslc` (shaderc) and a llama.cpp checkout. The hook was built and tested against llama.cpp commit `374d90a` (2026-11-20); newer versions may need the anchors in `apply_valight.py` updated.
+
+```bash
+# 1. patch llama.cpp (adds ~380 lines to ggml-vulkan.cpp, nothing else)
+cd llama.cpp
+git checkout 374d90a
+python3 /path/to/Rosetta-Valight/llama_patch/apply_valight.py . /path/to/Rosetta-Valight/llama_patch/valight_block.cpp
+cmake -B build -DGGML_VULKAN=ON && cmake --build build -j
+
+# 2. build the kernels
+LL=$PWD /path/to/Rosetta-Valight/kernels/build.sh
+
+# 3. run: point GGML_VK_VALIGHT at the kernels folder. Unset = stock llama.cpp, same binary.
+GGML_VK_VALIGHT=/path/to/Rosetta-Valight/kernels ./build/bin/llama-server -m model.gguf -ngl 99
+```
+
+The log prints `Valight: on for Vulkan0 (...)` when it's active. It only switches on for AMD GCN cards; anything else stays stock.
+
+Switches (environment variables):
+
+| Variable | Default | Does |
+|---|---|---|
+| `GGML_VK_VALIGHT` | unset (off) | folder with the `valight_*.spv` kernels |
+| `GGML_VK_VALIGHT_NO_INT8` | unset | `1` = use the f32 GEMM instead of int8 |
+| `GGML_VK_VALIGHT_NO_MOE` | unset | `1` = MoE experts stay stock |
+| `GGML_VK_VALIGHT_NO_IQ3` | unset | `1` = IQ3_S stays stock |
+| `GGML_VK_VALIGHT_MM_MIN` / `_INT8_MIN` | 48 / 8 | token count where the GEMM / int8 path takes over |
+
+Supported weights: q4_K, q6_K, IQ3_S (2D, rows divisible by 64). Everything else, and the token embedding, runs stock. On first use each eligible weight is reordered in place on the GPU into Valight's layout; that takes a few seconds once per load.
+
+### Test it yourself
+
+`llama_patch/ab_test.sh` runs perplexity, llama-bench and batched-bench with and without Valight on one card. `kernels/valight_mv.c` is the standalone harness: it checks every kernel against a CPU reference and times it with GPU timestamps.
+
+## Tips for mining cards
+
+- Mining cards often ship with a memory overclock in their VBIOS (2100 MHz on ours, about 269 GB/s). That's good for chat speed. Run a VRAM test anyway: one of our six cards had errors at stock 2100 MHz and runs clean at 2000.
+- The CPU barely matters once the model is on the card, but a 2-core Celeron does cost ~15 % chat speed when it's busy with something else.
+- Several llama-servers on a host with little RAM: use `--cache-ram 0` and `-t 1`.
+
+## License
+
+MIT, see [LICENSE](LICENSE). `kernels/iq3s_grid.glsl` is the IQ3_S codebook from ggml (MIT, the ggml authors); `llama_patch/` patches llama.cpp (MIT). See [THIRD_PARTY.md](THIRD_PARTY.md).

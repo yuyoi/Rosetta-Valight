@@ -1,8 +1,8 @@
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index cc00710..a530455 100644
+index cc00710..d04d9f6 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-@@ -8176,11 +8176,382 @@ void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_
+@@ -8176,11 +8176,475 @@ void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_
          { (uint32_t)dst->ne[1], (uint32_t)dst->ne[2], (uint32_t)dst->ne[3] });
  }
  
@@ -34,7 +34,7 @@ index cc00710..a530455 100644
 +    vk_pipeline id_q4k, id_q6k, mmid_q4k, mmid_q6k;   // MoE: per-pair matvec / grouped GEMM
 +    bool moe = false;
 +    std::vector<uint32_t> spv_quant, spv_mmq_q4k;
-+    vk_pipeline quant, mmq_q4k;     // int8 GEMM: tokens -> 8-bit pairs, then 2 multiply-adds per v_mad_u32_u24
++    vk_pipeline quant, mmq_q4k, mmq_q4k_w2;   // int8 GEMM (4 / 2 waves): tokens -> 8-bit pairs, 2 multiply-adds per v_mad_u32_u24
 +    vk_buffer qscratch;             // quantized tokens (packed pairs + per-block scales)
 +    bool mmq = false;
 +    uint32_t mmq_min = 8;           // tokens from which q4_K matmuls go int8 (GGML_VK_VALIGHT_INT8_MIN)
@@ -42,7 +42,6 @@ index cc00710..a530455 100644
 +    vk_pipeline iq3s[8], repack_iq3s;   // IQ3_S ("smaller bore"): ghost-table matvec, tokens in chunks of 8
 +    bool iq3 = false;
 +    vk_buffer tmp;
-+    std::set<std::pair<uint64_t, uint64_t>> repacked;
 +    size_t n_repacked = 0;
 +    size_t bytes_repacked = 0;
 +};
@@ -50,6 +49,87 @@ index cc00710..a530455 100644
 +static std::mutex valight_mutex;
 +static std::map<const vk_device_struct *, valight_dev> valight_devs;
 +static bool valight_iq3_on = false;   // IQ3_S kernels found (same .spv dir for every device)
++
++// Which weights are reordered: VkBuffer -> {offset -> bytes}. Every write into a Vulkan buffer clears the marks it
++// overlaps (a reloaded weight is raw again and simply gets reordered again), a device copy of a reordered tensor marks
++// the copy, and freeing or clearing a buffer drops all of its marks (freed device buffers can be cached and handed out
++// again). Without this, programs that stream or reload weights (stable-diffusion.cpp's offload / prefetch) would get
++// raw weights read as reordered ones.
++static std::map<uint64_t, std::map<uint64_t, uint64_t>> valight_marks;
++
++static uint64_t valight_vkb(ggml_backend_buffer_t buf) {
++    if (buf == nullptr || !ggml_backend_buffer_is_vk(buf)) {
++        return 0;
++    }
++    const vk_buffer & b = ((ggml_backend_vk_buffer_context *) buf->context)->dev_buffer;
++    return b ? (uint64_t) (VkBuffer) b->buffer : 0;
++}
++
++static uint64_t valight_toff(const ggml_tensor * t) {
++    return vk_tensor_offset(t) + t->view_offs;
++}
++
++// caller holds valight_mutex
++static bool valight_marked(uint64_t b, uint64_t off) {
++    auto it = valight_marks.find(b);
++    return it != valight_marks.end() && it->second.count(off) > 0;
++}
++
++static void valight_unmark(uint64_t b, uint64_t off, uint64_t len) {
++    if (b == 0 || len == 0) {
++        return;
++    }
++    std::lock_guard<std::mutex> lock(valight_mutex);
++    auto it = valight_marks.find(b);
++    if (it == valight_marks.end()) {
++        return;
++    }
++    for (auto i = it->second.begin(); i != it->second.end();) {
++        if (i->first < off + len && i->first + i->second > off) {
++            i = it->second.erase(i);
++        } else {
++            ++i;
++        }
++    }
++}
++
++static void valight_unmark_buffer(ggml_backend_buffer_t buf) {
++    const uint64_t b = valight_vkb(buf);
++    if (b != 0) {
++        std::lock_guard<std::mutex> lock(valight_mutex);
++        valight_marks.erase(b);
++    }
++}
++
++// hooks, called from ggml-vulkan's buffer functions (see apply_valight.py)
++static void valight_on_write(ggml_backend_buffer_t buf, const ggml_tensor * t, size_t off, size_t len) {
++    if (t != nullptr) {
++        valight_unmark(valight_vkb(buf), valight_toff(t) + off, len);
++    }
++}
++
++static void valight_on_copy(const ggml_tensor * src, const ggml_tensor * dst) {
++    if (src == nullptr || dst == nullptr) {
++        return;
++    }
++    const uint64_t d = valight_vkb(dst->buffer);
++    if (d == 0) {
++        return;
++    }
++    const uint64_t s = valight_vkb(src->buffer);
++    const uint64_t doff = valight_toff(dst), len = ggml_nbytes(src);
++    valight_unmark(d, doff, len);
++    if (s != 0) {
++        std::lock_guard<std::mutex> lock(valight_mutex);
++        auto it = valight_marks.find(s);
++        if (it != valight_marks.end()) {
++            auto j = it->second.find(valight_toff(src));
++            if (j != it->second.end() && j->second == len) {
++                valight_marks[d][doff] = len;   // the copy holds reordered data too
++            }
++        }
++    }
++}
 +
 +static bool valight_read_spv(const std::string & path, std::vector<uint32_t> & out) {
 +    std::ifstream f(path, std::ios::binary | std::ios::ate);
@@ -113,6 +193,7 @@ index cc00710..a530455 100644
 +                    valight_read_spv(d + "/valight_quant.spv", J.spv_quant) && valight_read_spv(d + "/valight_mmq_q4k.spv", J.spv_mmq_q4k)) {
 +                    valight_make_pipe(ctx->device, J.quant, "valight_quant", J.spv_quant, 3, sizeof(valight_quant_push), {});
 +                    valight_make_pipe(ctx->device, J.mmq_q4k, "valight_mmq_q4k", J.spv_mmq_q4k, 4, sizeof(valight_push), { 1, 8, 4, 256 });
++                    valight_make_pipe(ctx->device, J.mmq_q4k_w2, "valight_mmq_q4k_w2", J.spv_mmq_q4k, 4, sizeof(valight_push), { 1, 8, 2, 128 });
 +                    J.qscratch = ggml_vk_create_buffer_device(ctx->device, (size_t) 32 << 20);
 +                    J.mmq = true;
 +                    const char * imin = getenv("GGML_VK_VALIGHT_INT8_MIN");
@@ -202,7 +283,7 @@ index cc00710..a530455 100644
 +    }
 +    ggml_vk_sync_buffers(ctx, subctx);
 +    std::lock_guard<std::mutex> lock(valight_mutex);
-+    J->repacked.insert(key);
++    valight_marks[key.first][key.second] = ggml_nbytes(src0);
 +    J->n_repacked++;
 +    J->bytes_repacked += ggml_nbytes(src0);
 +    if (J->n_repacked == 1 || J->n_repacked % 64 == 0) {
@@ -223,7 +304,7 @@ index cc00710..a530455 100644
 +    bool done;
 +    {
 +        std::lock_guard<std::mutex> lock(valight_mutex);
-+        done = J->repacked.count(key) > 0;
++        done = valight_marked(key.first, key.second);
 +    }
 +    if (!valight_call_ok(src1, dst) || ctx->num_additional_fused_ops != 0) {
 +        if (done) {
@@ -251,21 +332,33 @@ index cc00710..a530455 100644
 +        return true;
 +    }
 +    if (!q6 && J->mmq && n >= J->mmq_min) {
-+        // int8 GEMM: quantize the tokens into the scratch buffer (packed pairs + per-block scales), then the kernel
-+        const uint32_t npairs = ((n + 7) / 8) * 4;                // whole 8-token tiles, the padding written as zeros
-+        const size_t xp_bytes = (size_t) npairs * k * 4;
-+        const size_t xs_off = (xp_bytes + 255) & ~(size_t) 255;
-+        const size_t xs_bytes = (size_t) n * (k / 32) * 8;
-+        if (xs_off + xs_bytes <= J->qscratch->size) {
-+            const valight_quant_push qp = { k, n, (uint32_t) (src1->nb[1] / 4), npairs, 0 };
-+            vk_subbuffer dXP{ J->qscratch, 0, xp_bytes };
-+            vk_subbuffer dXS{ J->qscratch, xs_off, xs_bytes };
-+            ggml_vk_sync_buffers(ctx, subctx);                     // the previous int8 matmul may still read the scratch
-+            ggml_pipeline_request_descriptor_sets(ctx, J->quant, 1);
-+            ggml_vk_dispatch_pipeline(ctx, subctx, J->quant, { dB, dXP, dXS }, qp, { (npairs * (k / 32) + 63) / 64, 1, 1 });
-+            ggml_vk_sync_buffers(ctx, subctx);
-+            ggml_pipeline_request_descriptor_sets(ctx, J->mmq_q4k, 1);
-+            ggml_vk_dispatch_pipeline(ctx, subctx, J->mmq_q4k, { dA, dXP, dXS, dD }, pc, { (m + 63) / 64, (n + 7) / 8, 1 });
++        // int8 GEMM: quantize the tokens into the scratch buffer (packed pairs + per-block scales), then the kernel.
++        // Tokens go in chunks that fit the scratch (image models: 4608 tokens x k 12288 would need ~113 MB), and the
++        // kernel splits k over 2 waves up to k = 8192 (Flux-shape sweep: 2-11 % faster), 4 waves above.
++        const size_t per_tok = (size_t) k * 2 + (size_t) (k / 32) * 8;    // packed pairs + (dx, sum) per token
++        const uint32_t cmax = (uint32_t) std::min<size_t>(((n + 7) / 8) * 8, (J->qscratch->size - 512) / per_tok) & ~7u;
++        if (cmax >= 8) {
++            // 2 waves: +2-6 % for prompts / images (n >= 64), but -11..-18 % for 8-16 chats decoding at once
++            vk_pipeline & mp = (k <= 8192 && n >= 64 && J->mmq_q4k_w2) ? J->mmq_q4k_w2 : J->mmq_q4k;
++            for (uint32_t c0 = 0; c0 < n; c0 += cmax) {
++                const uint32_t cn = std::min(cmax, n - c0);
++                const uint32_t npairs = ((cn + 7) / 8) * 4;           // whole 8-token tiles, the padding written as zeros
++                const size_t xp_bytes = (size_t) npairs * k * 4;
++                const size_t xs_off = (xp_bytes + 255) & ~(size_t) 255;
++                const size_t xs_bytes = (size_t) cn * (k / 32) * 8;
++                const valight_quant_push qp = { k, cn, (uint32_t) (src1->nb[1] / 4), npairs, 0 };
++                const valight_push pcc = { m, k, pc.xstride, pc.ystride, cn };
++                vk_subbuffer dBc{ dB.buffer, dB.offset + (size_t) c0 * src1->nb[1], (size_t) cn * src1->nb[1] };
++                vk_subbuffer dDc{ dD.buffer, dD.offset + (size_t) c0 * dst->nb[1], (size_t) cn * dst->nb[1] };
++                vk_subbuffer dXP{ J->qscratch, 0, xp_bytes };
++                vk_subbuffer dXS{ J->qscratch, xs_off, xs_bytes };
++                ggml_vk_sync_buffers(ctx, subctx);                     // the previous int8 matmul may still read the scratch
++                ggml_pipeline_request_descriptor_sets(ctx, J->quant, 1);
++                ggml_vk_dispatch_pipeline(ctx, subctx, J->quant, { dBc, dXP, dXS }, qp, { (npairs * (k / 32) + 63) / 64, 1, 1 });
++                ggml_vk_sync_buffers(ctx, subctx);
++                ggml_pipeline_request_descriptor_sets(ctx, mp, 1);
++                ggml_vk_dispatch_pipeline(ctx, subctx, mp, { dA, dXP, dXS, dDc }, pcc, { (m + 63) / 64, (cn + 7) / 8, 1 });
++            }
 +            return true;
 +        }
 +    }
@@ -335,7 +428,7 @@ index cc00710..a530455 100644
 +    bool done;
 +    {
 +        std::lock_guard<std::mutex> lock(valight_mutex);
-+        done = J->repacked.count(key) > 0;
++        done = valight_marked(key.first, key.second);
 +    }
 +    if (!valight_call_ok_id(src1, ids, dst) || ctx->num_additional_fused_ops != 0) {
 +        if (done) {
@@ -385,7 +478,7 @@ index cc00710..a530455 100644
  
      // Handle huge A matrix by splitting the M dimensions. This works well for convolution use cases
      // where the M dimension is very large.
-@@ -8856,6 +9227,9 @@ void ggml_vk_mul_mat_id(ggml_backend_vk_context * ctx, vk_context& subctx, const
+@@ -8856,6 +9320,9 @@ void ggml_vk_mul_mat_id(ggml_backend_vk_context * ctx, vk_context& subctx, const
      ggml_tensor * src1 = dst->src[1];
      ggml_tensor * src2 = dst->src[2];
      VK_LOG_DEBUG("ggml_vk_mul_mat_id(" << src0 << ", " << src1 << ", " << src2 << ", " << dst << ")");
@@ -395,7 +488,95 @@ index cc00710..a530455 100644
      if (ggml_vk_use_mul_mat_vec_id(cgraph, node_idx)) {
          ggml_vk_mul_mat_vec_id_q_f16(ctx, subctx, cgraph, node_idx);
      } else {
-@@ -14829,6 +15203,9 @@ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgr
+@@ -14100,6 +14567,7 @@ bool ggml_backend_buffer_is_vk(ggml_backend_buffer_t buffer) {
+ }
+ 
+ void ggml_backend_vk_buffer_free_buffer(ggml_backend_buffer_t buffer) {
++    valight_unmark_buffer(buffer);   // Valight
+     VK_LOG_MEMORY("ggml_backend_vk_buffer_free_buffer()");
+     ggml_backend_vk_buffer_context * ctx = (ggml_backend_vk_buffer_context *)buffer->context;
+     ggml_vk_destroy_buffer(ctx->dev_buffer);
+@@ -14121,6 +14589,7 @@ enum ggml_status ggml_backend_vk_buffer_init_tensor(ggml_backend_buffer_t buffer
+ }
+ 
+ void ggml_backend_vk_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
++    valight_on_write(buffer, tensor, offset, size);   // Valight
+     VK_LOG_DEBUG("ggml_backend_vk_buffer_memset_tensor(" << buffer << ", " << tensor << ", " << value << ", " << offset << ", " << size << ")");
+     ggml_backend_vk_buffer_context * buf_ctx = (ggml_backend_vk_buffer_context *)buffer->context;
+     vk_buffer buf = buf_ctx->dev_buffer;
+@@ -14134,6 +14603,7 @@ void ggml_backend_vk_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_ten
+ }
+ 
+ void ggml_backend_vk_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
++    valight_on_write(buffer, tensor, offset, size);   // Valight
+     VK_LOG_DEBUG("ggml_backend_vk_buffer_set_tensor(" << buffer << ", " << tensor << ", " << data << ", " << offset << ", " << size << ")");
+     ggml_backend_vk_buffer_context * buf_ctx = (ggml_backend_vk_buffer_context *)buffer->context;
+     vk_buffer buf = buf_ctx->dev_buffer;
+@@ -14147,6 +14617,7 @@ void ggml_backend_vk_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor
+ 
+ void ggml_backend_vk_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset,
+                                                  size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
++    valight_on_write(buffer, tensor, offset, (n_copies ? stride_tensor * (n_copies - 1) : 0) + size);   // Valight
+     VK_LOG_DEBUG("ggml_backend_vk_buffer_set_tensor_2d(" << buffer << ", " << tensor << ", " << data << ", " << offset << ", " << size << ", " <<
+                  n_copies << ", " << stride_tensor << ", " << stride_data << ")");
+     ggml_backend_vk_buffer_context * buf_ctx = (ggml_backend_vk_buffer_context *)buffer->context;
+@@ -14188,6 +14659,7 @@ void ggml_backend_vk_buffer_get_tensor_2d(ggml_backend_buffer_t buffer, const gg
+ }
+ 
+ bool ggml_backend_vk_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * src, ggml_tensor * dst) {
++    valight_on_copy(src, dst);   // Valight
+     if (ggml_nbytes(src) == 0) {
+         return true;
+     }
+@@ -14215,6 +14687,7 @@ static vk_buffer & ggml_vk_tensor_dev_buffer(const ggml_tensor * tensor) {
+ 
+ void ggml_backend_vk_buffer_set_tensor_n(ggml_backend_buffer_t buffer, ggml_tensor * const * tensors, const void * const * data,
+                                          const size_t * offsets, const size_t * sizes, size_t n_tensors) {
++    for (size_t vi = 0; vi < n_tensors; vi++) { valight_on_write(tensors[vi]->buffer, tensors[vi], offsets[vi], sizes[vi]); }   // Valight
+     VK_LOG_DEBUG("ggml_backend_vk_buffer_set_tensor_n(" << buffer << ", " << n_tensors << ")");
+     std::vector<vk_buffer_region> regions(n_tensors);
+     for (size_t i = 0; i < n_tensors; i++) {
+@@ -14238,6 +14711,7 @@ void ggml_backend_vk_buffer_get_tensor_n(ggml_backend_buffer_t buffer, const ggm
+ }
+ 
+ bool ggml_backend_vk_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, const ggml_tensor * const * srcs, ggml_tensor * const * dsts, size_t n_tensors) {
++    for (size_t vi = 0; vi < n_tensors; vi++) { valight_on_copy(srcs[vi], dsts[vi]); }   // Valight
+     VK_LOG_DEBUG("ggml_backend_vk_buffer_cpy_tensor_n(" << buffer << ", " << n_tensors << ")");
+     for (size_t i = 0; i < n_tensors; i++) {
+         if (!ggml_backend_buffer_is_vk(srcs[i]->view_src ? srcs[i]->view_src->buffer : srcs[i]->buffer)) {
+@@ -14257,6 +14731,7 @@ bool ggml_backend_vk_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, const ggm
+ }
+ 
+ void ggml_backend_vk_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
++    valight_unmark_buffer(buffer);   // Valight
+     ggml_backend_vk_buffer_context * ctx = (ggml_backend_vk_buffer_context *)buffer->context;
+ 
+     ggml_vk_buffer_memset(ctx->dev_buffer, 0, value, buffer->size);
+@@ -14400,6 +14875,7 @@ static ggml_backend_buffer_type_t ggml_backend_vk_get_default_buffer_type(ggml_b
+ 
+ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset,
+                                                 size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
++    valight_on_write(tensor->buffer, tensor, offset, (n_copies ? stride_tensor * (n_copies - 1) : 0) + size);   // Valight
+     VK_LOG_DEBUG("ggml_backend_vk_set_tensor_2d_async(" << size << ", " << n_copies << ")");
+     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
+     GGML_ASSERT((tensor->buffer->buft == ggml_backend_vk_get_default_buffer_type(backend) || tensor->buffer->buft == ggml_backend_vk_host_buffer_type()) && "unsupported buffer type");
+@@ -14457,6 +14933,7 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
+ }
+ 
+ static void ggml_backend_vk_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
++    valight_on_write(tensor->buffer, tensor, offset, size);   // Valight
+     VK_LOG_DEBUG("ggml_backend_vk_set_tensor_async(" << size << ")");
+     ggml_backend_vk_set_tensor_2d_async(backend, tensor, data, offset, size, 1, size, size);
+ }
+@@ -14518,6 +14995,7 @@ static void ggml_backend_vk_get_tensor_async(ggml_backend_t backend, const ggml_
+ }
+ 
+ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst) {
++    valight_on_copy(src, dst);   // Valight
+     VK_LOG_DEBUG("ggml_backend_vk_cpy_tensor_async(" << src << " -> " << dst << ", size=" << ggml_nbytes(src) << ")");
+     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend_dst->context;
+ 
+@@ -14829,6 +15307,9 @@ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgr
      };
  
      if ((ops.size() == 2 || ops.size() == 3) && ops.begin()[0] == GGML_OP_MUL_MAT && ops.begin()[1] == GGML_OP_ADD) {
@@ -405,7 +586,7 @@ index cc00710..a530455 100644
          // additional constraints specific to this fusion
          const ggml_tensor *mul = cgraph->nodes[node_idx];
          const ggml_tensor *add = cgraph->nodes[node_idx + 1];
-@@ -14879,6 +15256,9 @@ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgr
+@@ -14879,6 +15360,9 @@ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgr
      };
  
      if ((ops.size() == 2 || ops.size() == 3) && ops.begin()[0] == GGML_OP_MUL_MAT_ID && ops.begin()[1] == GGML_OP_ADD_ID) {
@@ -415,7 +596,7 @@ index cc00710..a530455 100644
          // additional constraints specific to this fusion
          const ggml_tensor *mul = cgraph->nodes[node_idx];
          const ggml_tensor *add = cgraph->nodes[node_idx + 1];
-@@ -14918,6 +15298,9 @@ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgr
+@@ -14918,6 +15402,9 @@ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgr
      }
  
      if (ops.size() == 2 && ops.begin()[0] == GGML_OP_MUL_MAT_ID && ops.begin()[1] == GGML_OP_MUL) {
@@ -425,7 +606,7 @@ index cc00710..a530455 100644
          // additional constraints specific to this fusion
          const ggml_tensor *mmid = cgraph->nodes[node_idx];
          const ggml_tensor *mul = cgraph->nodes[node_idx + 1];
-@@ -15428,6 +15811,7 @@ static int32_t find_first_set(uint32_t x) {
+@@ -15428,6 +15915,7 @@ static int32_t find_first_set(uint32_t x) {
  static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
      VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
      ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;

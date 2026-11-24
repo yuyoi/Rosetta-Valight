@@ -13,6 +13,8 @@
 //  - per tile of BC keys a row block's NW partial scores (32 dims each) meet in LDS (double-buffered, one barrier per
 //    tile). Every wave adds the NW partials in the same order, so all waves agree bit for bit on the softmax.
 //  - softmax in base 2: Q is pre-scaled by scale * log2(e) (push constant), exp2 is the native v_exp_f32.
+//  - optional f16 mask (LLM prompts: causal, any -inf / 0 pattern): one 16-byte load per lane per tile of 8 keys,
+//    added to the scores (times log2(e)). Grouped-query heads share their kv head (h / ratio).
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_basic : require
 
@@ -29,6 +31,7 @@ layout(std430, binding = 0) restrict readonly buffer BQ { vec4 q4[]; };
 layout(std430, binding = 1) restrict readonly buffer BK { vec4 k4[]; };   // f32 [kv head - hk0][key][D], KVP keys (zero pad)
 layout(std430, binding = 2) restrict readonly buffer BV { vec4 v4[]; };
 layout(std430, binding = 3) restrict writeonly buffer BO { vec4 o4[]; };
+layout(std430, binding = 4) restrict readonly buffer BM { uvec4 m4[]; };   // f16 mask rows (8 halves per uvec4), if mrow4 != 0
 
 layout(push_constant) uniform PC {
     uint N, KV, ratio, hk0;   // query rows, keys, query heads per kv head, first kv head held in K/V
@@ -36,6 +39,7 @@ layout(push_constant) uniform PC {
     uint H, h0, ooff;         // query heads in dst, first query head of this dispatch, dst batch offset (vec4)
     float scale;              // softmax scale * log2(e)
     uint KVP;                 // keys per head in K/V, padded with zero rows to a multiple of 32 (>= BC)
+    uint mrow4, moff4;        // mask: row stride and batch offset in uvec4 (8 halves); mrow4 = 0: no mask
 } p;
 
 shared float sp[2u * RB * NW * BC * 64u];
@@ -96,6 +100,16 @@ void main() {
                 x += sp[buf + (w2 * BC + c) * 64u + lane];
             }
             s[c] = (j0 + c < p.KV) ? x : NEG_INF;
+        }
+        if (p.mrow4 != 0u) {                     // mask row of this query, BC / 8 loads of 8 halves
+            [[unroll]] for (uint u = 0; u < BC / 8u; u++) {
+                const uvec4 mm = m4[p.moff4 + qrow * p.mrow4 + t * (BC / 8u) + u];
+                const vec2 m0 = unpackHalf2x16(mm.x), m1 = unpackHalf2x16(mm.y), m2 = unpackHalf2x16(mm.z), m3 = unpackHalf2x16(mm.w);
+                s[8u * u + 0u] += 1.4426950408889634 * m0.x;  s[8u * u + 1u] += 1.4426950408889634 * m0.y;
+                s[8u * u + 2u] += 1.4426950408889634 * m1.x;  s[8u * u + 3u] += 1.4426950408889634 * m1.y;
+                s[8u * u + 4u] += 1.4426950408889634 * m2.x;  s[8u * u + 5u] += 1.4426950408889634 * m2.y;
+                s[8u * u + 6u] += 1.4426950408889634 * m3.x;  s[8u * u + 7u] += 1.4426950408889634 * m3.y;
+            }
         }
         // online softmax, all in this lane
         float mx = M;

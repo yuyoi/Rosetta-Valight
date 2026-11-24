@@ -47,6 +47,17 @@ A first version used 2 waves for every batch size: prompts the same, but 8 and 1
 - prompts and 4 / 8 chats unchanged (248 / 81.8 / 97.4);
 - chat-path perplexity 8.9926 → 8.9928: the RMS norm after the add now sums on its own instead of through stock's fused add-and-norm path.
 
+**Long context** (later still: Valight attention for masked prompts too). Qwen3-8B Q4_K_M with `attn_v` in q6_K, llama-bench, before → after:
+
+| Context already in the cache | 0 | 2048 | 8192 |
+|---|---|---|---|
+| Prompt, pp512 | 247.6 → 250.2 | 202.9 → **219.2** (+8 %) | 129.7 → **163.2** (+26 %) |
+| Chat, tg128 | 34.1 → **35.3** | 31.8 → 32.9 | 27.1 → 27.5 |
+
+Perplexity with the Valight attention on prompts: 9.3658 → 9.3625 at 512 context, and 8.0429 → 8.0483 at 4096.
+
+Chat decode keeps the stock attention shader. At 8k context it reads ~1.2 GB of cache per token, which is why chat drops 23 % there.
+
 Where the time goes (perf logger):
 
 | Per chat token (29.9 ms) | GPU time | Reads at |

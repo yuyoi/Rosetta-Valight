@@ -61,8 +61,8 @@ Full tables, caveats and the 3060 comparison: [docs/BENCHMARKS.md](docs/BENCHMAR
 | MoE variants (`MUL_MAT_ID`) | the same kernels per expert, work split across workgroups | prompts +21 % |
 | `mv_iq3s_rpl` | IQ3_S matvec with a 32 KB "ghost table" in LDS | 1.72x stock IQ3_S, faster than q4_K |
 | `binop` | f32 add / mul for same-shape, bias-row and per-channel layouts, plain vec4 streaming | 1.45-3.2x, exact |
-| `fa_rpl` | flash attention, one query row per lane, K/V through the scalar unit (unmasked: image models) | 1.3-1.8x per attention call |
-| FA tiles | flash-attention tile shapes picked for GCN, for the masked attention that stays stock | ~1.06x on real attention |
+| `fa_rpl` | flash attention, one query row per lane, K/V through the scalar unit (image models, LLM prompts with their mask) | 1.3-1.8x per attention call; long-context prompts +26 % at 8k |
+| FA tiles | flash-attention tile shapes picked for GCN, for the attention that stays stock (chat decode) | ~1.06x on real attention |
 
 How each one works, and the dead ends: [docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md).
 

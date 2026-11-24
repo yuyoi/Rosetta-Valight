@@ -14,7 +14,7 @@ struct valight_repack_push { uint32_t nsb, blk16, np, tail16, nunits; };
 struct valight_id_push { uint32_t m, k, xstride, ystride, n, nused, ne11, bs1, bs2, ds1, ds2, istride, nsplit; };
 struct valight_quant_push { uint32_t k, n, xstride, npairs, pad; };
 struct valight_binop_push { uint32_t n4, mode, op, row4, plane4, C, bN, pad; };
-struct valight_fa_push { uint32_t N, KV, ratio, hk0, qs1, qs2, qoff, H, h0, ooff; float scale; uint32_t KVP; };
+struct valight_fa_push { uint32_t N, KV, ratio, hk0, qs1, qs2, qoff, H, h0, ooff; float scale; uint32_t KVP, mrow4, moff4; };
 struct valight_kvf_push { uint32_t KV, s1, s2, base, hk0, f32in, KVP, pad; };
 
 struct valight_dev {
@@ -45,6 +45,7 @@ struct valight_dev {
     std::vector<uint32_t> spv_fa, spv_kvf;
     vk_pipeline fa[2][2], kvf[2];    // flash attention, row per lane ([D = 64, 128][1 / fa_rb row blocks]) + K/V to f32
     uint32_t fa_rb[2] = { 6, 3 };   // row blocks of 64 per workgroup in the big variant (12 waves)
+    uint32_t fa_bc = 8;             // keys per tile (the mask path needs a multiple of 8)
     vk_buffer fascratch;            // f32 K and V for a chunk of heads
     bool fa_on = false;
     vk_buffer tmp;
@@ -230,6 +231,7 @@ static valight_dev * valight_get(ggml_backend_vk_context * ctx) {
                     valight_read_spv(d + "/valight_fa.spv", J.spv_fa) && valight_read_spv(d + "/valight_kvf.spv", J.spv_kvf)) {
                     const char * bce = getenv("GGML_VK_VALIGHT_FA_BC");
                     const uint32_t bc = bce && *bce ? (uint32_t) std::min(32, std::max(1, atoi(bce))) : 8;
+                    J.fa_bc = bc;
                     const char * rbe = getenv("GGML_VK_VALIGHT_FA_RB");   // row blocks for D = 128 (D = 64 gets twice that)
                     if (rbe && *rbe) {
                         J.fa_rb[1] = (uint32_t) std::min(4, std::max(1, atoi(rbe)));
@@ -237,9 +239,9 @@ static valight_dev * valight_get(ggml_backend_vk_context * ctx) {
                     }
                     for (int pi = 0; pi < 2; pi++) {
                         const uint32_t D = pi ? 128 : 64, nw = D / 32;
-                        valight_make_pipe(ctx->device, J.fa[pi][0], "valight_fa_" + std::to_string(D), J.spv_fa, 4, sizeof(valight_fa_push),
+                        valight_make_pipe(ctx->device, J.fa[pi][0], "valight_fa_" + std::to_string(D), J.spv_fa, 5, sizeof(valight_fa_push),
                                           { 64 * nw, D, bc, 1 });
-                        valight_make_pipe(ctx->device, J.fa[pi][1], "valight_fa_" + std::to_string(D) + "_rb", J.spv_fa, 4,
+                        valight_make_pipe(ctx->device, J.fa[pi][1], "valight_fa_" + std::to_string(D) + "_rb", J.spv_fa, 5,
                                           sizeof(valight_fa_push), { 64 * nw * J.fa_rb[pi], D, bc, J.fa_rb[pi] });
                     }
                     valight_make_pipe(ctx->device, J.kvf[0], "valight_kvf_64", J.spv_kvf, 2, sizeof(valight_kvf_push), { 16 });
@@ -380,14 +382,14 @@ static bool valight_try_binop(ggml_backend_vk_context * ctx, vk_context & subctx
     return true;
 }
 
-// Flash attention for big batches without a mask (image models): fa_rpl.comp, one query row per lane, K/V through the
-// scalar unit. K and V are first copied to f32 in the 32 MB scratch, a chunk of kv heads at a time. Everything else
-// (masks, sinks, softcap, ALiBi, other head sizes, small batches) stays stock.
+// Flash attention for big batches (image models; LLM prompts with their f16 mask): fa_rpl.comp, one query row per
+// lane, K/V through the scalar unit. K and V are first copied to f32 in the 32 MB scratch, a chunk of kv heads at a
+// time. Everything else (sinks, softcap, ALiBi, other head sizes, fewer than 64 rows = chat decode) stays stock.
 static bool valight_try_fa(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * q, const ggml_tensor * k,
                            const ggml_tensor * v, const ggml_tensor * mask, const ggml_tensor * sinks, ggml_tensor * dst,
                            const ggml_tensor * affine) {
     valight_dev * J = valight_get(ctx);   // nullptr when Valight is off
-    if (J == nullptr || !J->fa_on || mask != nullptr || sinks != nullptr || affine != nullptr) {
+    if (J == nullptr || !J->fa_on || sinks != nullptr || affine != nullptr) {
         return false;
     }
     float scale, max_bias, softcap;
@@ -420,6 +422,14 @@ static bool valight_try_fa(ggml_backend_vk_context * ctx, vk_context & subctx, c
         }
     }
     const int64_t KVP = (KV + 31) / 32 * 32;          // keys per head in the scratch, zero rows up to a multiple of 32
+    // mask (LLM prompts): f16 rows of >= KV keys (padded to 8), one plane for all heads, one per batch or shared
+    if (mask != nullptr) {
+        if (mask->type != GGML_TYPE_F16 || mask->nb[0] != 2 || mask->ne[0] < (KV + 7) / 8 * 8 || mask->ne[1] < N ||
+            mask->ne[2] != 1 || (mask->ne[3] != 1 && mask->ne[3] != B) || mask->nb[1] % 16 != 0 || mask->nb[3] % 16 != 0 ||
+            ggml_nbytes(mask) / 16 > UINT32_MAX || J->fa_bc % 8 != 0) {
+            return false;
+        }
+    }
     const size_t head_bytes = (size_t) KVP * D * 4;   // one kv head in f32
     const size_t half = J->fascratch->size / 2;
     const uint32_t hc = (uint32_t) std::min<size_t>(half / head_bytes, (size_t) HK);   // kv heads per chunk
@@ -430,11 +440,15 @@ static bool valight_try_fa(ggml_backend_vk_context * ctx, vk_context & subctx, c
     vk_subbuffer dK = ggml_vk_tensor_subbuffer(ctx, k);
     vk_subbuffer dV = ggml_vk_tensor_subbuffer(ctx, v);
     vk_subbuffer dO = ggml_vk_tensor_subbuffer(ctx, dst);
+    vk_subbuffer dM = mask != nullptr ? ggml_vk_tensor_subbuffer(ctx, mask) : dQ;   // dummy when there is no mask
     const int pi = D == 128 ? 1 : 0;
     const uint32_t ratio = (uint32_t) (H / HK);
-    // several row blocks per workgroup share each K/V fetch; small batches keep 1 so the last workgroup isn't mostly empty
+    // several row blocks per workgroup share each K/V fetch (image models). Only when the last workgroup isn't mostly
+    // empty and a dispatch still has >= 96 workgroups for the 32 CUs: LLM prompts (512 rows, long KV) run 1 row block
+    // per workgroup (8k-deep prompts 135 -> 163 t/s on Qwen3-8B).
     const uint32_t rows_big = 64 * J->fa_rb[pi];
-    const bool big = (int64_t) ((N + rows_big - 1) / rows_big * rows_big - N) * 8 <= N;
+    const bool big = (int64_t) ((N + rows_big - 1) / rows_big * rows_big - N) * 8 <= N &&
+                     (int64_t) ((N + rows_big - 1) / rows_big) * std::min<int64_t>(H, (int64_t) hc * ratio) >= 96;
     vk_pipeline & fap = J->fa[pi][big ? 1 : 0];
     const uint32_t wg_rows = big ? rows_big : 64;
     for (int64_t b = 0; b < B; b++) {
@@ -454,9 +468,11 @@ static bool valight_try_fa(ggml_backend_vk_context * ctx, vk_context & subctx, c
             ggml_vk_sync_buffers(ctx, subctx);
             const valight_fa_push fp = { (uint32_t) N, (uint32_t) KV, ratio, hk0, (uint32_t) (q->nb[1] / 16), (uint32_t) (q->nb[2] / 16),
                                          (uint32_t) (b * q->nb[3] / 16), (uint32_t) H, hk0 * ratio, (uint32_t) (b * N * H * D / 4),
-                                         scale * 1.4426950408889634f, (uint32_t) KVP };
+                                         scale * 1.4426950408889634f, (uint32_t) KVP,
+                                         mask ? (uint32_t) (mask->nb[1] / 16) : 0u,
+                                         mask && mask->ne[3] > 1 ? (uint32_t) (b * mask->nb[3] / 16) : 0u };
             ggml_pipeline_request_descriptor_sets(ctx, fap, 1);
-            ggml_vk_dispatch_pipeline(ctx, subctx, fap, { dQ, sK, sV, dO }, fp, { (uint32_t) ((N + wg_rows - 1) / wg_rows), nh * ratio, 1 });
+            ggml_vk_dispatch_pipeline(ctx, subctx, fap, { dQ, sK, sV, dO, dM }, fp, { (uint32_t) ((N + wg_rows - 1) / wg_rows), nh * ratio, 1 });
         }
     }
     return true;

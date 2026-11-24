@@ -90,7 +90,11 @@ What mattered:
 - **Occupancy beats everything.** 16 keys per tile needs 104 VGPRs (2 waves per SIMD) and runs at half the speed of 8 keys per tile (84 VGPRs, 3 waves).
 - **The scalar cache sets the ceiling**, at about 2-2.5 TFLOPS. Every multiply-add needs its own scalar, which is the same wall the first GEMM try hit.
 
-Result: 1.3-1.8x per attention call inside SDXL and Anima, exact to ~1e-6 relative (about the same as stock's own tile changes). Masked attention (LLM prompts) stays on the stock shader, with tile shapes from a Polaris sweep: rows 16 / cols 32 / row-split 4 / D-split 16 for 128-wide heads, and 8 / 64 / 2 / 8 for 64-wide heads.
+Result: 1.3-1.8x per attention call inside SDXL and Anima, exact to ~1e-6 relative (about the same as stock's own tile changes).
+
+**LLM prompts** use the same kernel with their f16 mask: one 16-byte load per lane per tile of 8 keys, added to the scores. Grouped-query heads share their kv head. A 512-token prompt chunk has few rows and a long key range, so it runs 1 row block per workgroup (multi-row-block workgroups only when a dispatch still has 96+ of them). Prompts with 8k tokens of context: 130 → 163 t/s on Qwen3-8B.
+
+Chat decode (1 token) and anything with sinks, softcap or ALiBi stay on the stock shader, with tile shapes from a Polaris sweep: rows 16 / cols 32 / row-split 4 / D-split 16 for 128-wide heads, and 8 / 64 / 2 / 8 for 64-wide heads.
 
 ## 8. The Wan / Qwen-Image VAE on single images (`sdcpp_patch/`)
 

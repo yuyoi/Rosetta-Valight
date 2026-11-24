@@ -99,6 +99,9 @@ Switches (environment variables):
 | `GGML_VK_VALIGHT_NO_FUSE_ADD` | unset | `1` = the 1-token matvec doesn't fold in the residual add |
 | `GGML_VK_VALIGHT_NO_FA` | unset | `1` = flash attention stays on llama.cpp's shader |
 | `GGML_VK_VALIGHT_NO_FA_TILES` | unset | `1` = that shader keeps llama.cpp's tile shapes |
+| `GGML_VK_VALIGHT_STAGING_MB` | 64 | upload buffers in system RAM above this size are released after loading; `0` = keep them (ggml's behaviour) |
+
+Two things keep work on the card and out of system RAM (see "System RAM" in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)): Valight releases ggml's upload buffer after loading, and for stable-diffusion.cpp set `GGML_VK_REUSE_BUFFERS=0` when a model is close to filling the card.
 
 Supported weights: q4_K, q6_K, IQ3_S (2D, rows divisible by 64). Everything else, and the token embedding, runs stock. On first use each eligible weight is reordered in place on the GPU into Valight's layout; that takes a few seconds once per load. Weights that are overwritten, reloaded or streamed later (stable-diffusion.cpp offloading) are noticed through hooks on every buffer write and reordered again.
 

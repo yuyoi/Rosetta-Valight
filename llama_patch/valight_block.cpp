@@ -666,5 +666,30 @@ static bool valight_try_mul_mat_id(ggml_backend_vk_context * ctx, vk_context & s
     }
     return true;
 }
+
+// System RAM diet. ggml keeps its upload / readback staging buffers (host memory: system RAM, GTT on a discrete card)
+// at the size of the largest tensor it ever transferred, until the backend is freed. A model with one big table
+// (HiDream's 1.2 GB token embedding) pins that much system RAM for the whole run. Called after every synchronize,
+// when no transfer is pending: staging buffers above GGML_VK_VALIGHT_STAGING_MB (default 64; 0 keeps ggml's
+// behaviour) are released, and the next transfer makes a new one of the size it needs.
+static void valight_trim_staging(ggml_backend_vk_context * ctx) {
+    static const size_t cap = [] {
+        if (getenv("GGML_VK_VALIGHT") == nullptr) {
+            return (size_t) 0;
+        }
+        const char * e = getenv("GGML_VK_VALIGHT_STAGING_MB");
+        return (size_t) (e && *e ? std::max(0, atoi(e)) : 64) << 20;
+    }();
+    if (cap == 0) {
+        return;
+    }
+    if (ctx->sync_staging != nullptr && ctx->sync_staging->size > cap) {
+        ggml_vk_destroy_buffer(ctx->sync_staging);
+    }
+    std::lock_guard<std::recursive_mutex> guard(ctx->device->mutex);
+    if (ctx->device->sync_staging != nullptr && ctx->device->sync_staging->size > cap) {
+        ggml_vk_destroy_buffer(ctx->device->sync_staging);
+    }
+}
 // ===================== end Valight =====================
 

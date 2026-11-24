@@ -109,5 +109,15 @@ if len(defs) == 1:
 else:
     print("  hook skipped (%d definitions): ggml_vk_flash_attn" % len(defs))
 
+# 8. system RAM diet: after every synchronize, hand back staging buffers bigger than GGML_VK_VALIGHT_STAGING_MB (64).
+sync_fn = "static void ggml_backend_vk_synchronize(ggml_backend_t backend) {"
+sync_call = "ggml_vk_synchronize(ctx);"
+if s.count(sync_fn) == 1 and sync_call in s[s.index(sync_fn):s.index(sync_fn) + 600]:
+    j = s.index(sync_call, s.index(sync_fn)) + len(sync_call)
+    s = s[:j] + "\n    valight_trim_staging(ctx);   // Valight" + s[j:]
+    print("  hook: staging trim after synchronize")
+else:
+    print("  hook skipped: staging trim (ggml_backend_vk_synchronize not found)")
+
 open(path, "w", encoding="utf-8", newline="\n").write(s)
 print("patched", path)

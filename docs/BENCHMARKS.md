@@ -158,7 +158,18 @@ From these rates a 4-image, 28-step job works out to 856 → 591 s (1.45x). VAE 
 **System RAM: keeping the work on the card** (2026-11-24, RX 470 8 GB on a host with 8 GB of RAM; memory read once per second from `mem_info_vram_used` / `mem_info_gtt_used`):
 
 - **ggml's buffer cache can push a work buffer into system RAM.** stable-diffusion.cpp turns the Vulkan buffer cache on. A freed work buffer stays alive on the card; the next one has a slightly different size, misses the cache, no longer fits, and the kernel places it in GTT, where it stays for the rest of the run. The card then reaches it over the PCIe link. Flux at 1024 px on one card: 6.7 GB on the card, 0.73 GB of work buffer in system RAM, and 553 s/step. With `GGML_VK_REUSE_BUFFERS=0`: 7.4 GB on the card, 0.2 GB in GTT, **22.1 s/step**, the same as the two-card split, and the Flux.1-dev picture is bit-identical to the split one (559 s against 562 s for 20 steps). Changing `--max-vram` or keeping the VAE off the card does not help. The same switch leaves HiDream and Juggernaut unchanged and saves 650 MB of card memory for Qwen-Image-2.1 at the same speed.
-- **ggml keeps its upload buffer.** The staging buffer for uploads lives in host memory, only ever grows, and is freed when the backend is. After loading, system RAM holds a buffer the size of the model's largest tensor: 0.18 GB for Juggernaut, 0.44 GB for Qwen-Image-2.1, 1.21 GB for a HiDream file with its token table at bf16. Valight now releases staging buffers above `GGML_VK_VALIGHT_STAGING_MB` (64) after every synchronize. HiDream while sampling: GTT 1.21 → 0.04 GB, free RAM 4.68 → 5.85 GB, 4.70 → 4.72 s/step, bit-identical pictures (also for Juggernaut and Qwen-Image-2.1). The loading peak is unchanged.
+- **ggml keeps its upload buffer.** The staging buffer for uploads lives in host memory, only ever grows, and is freed when the backend is. After loading, system RAM holds a buffer the size of the model's largest tensor: 0.18 GB for Juggernaut, 0.44 GB for Qwen-Image-2.1, 1.21 GB for a HiDream file with its token table at bf16. Valight now releases staging buffers above `GGML_VK_VALIGHT_STAGING_MB` (64) after every synchronize. HiDream while sampling: GTT 1.21 → 0.04 GB, free RAM 4.68 → 5.85 GB, 4.70 → 4.72 s/step, bit-identical pictures (also for Juggernaut and Qwen-Image-2.1).
+- **Loading in pieces.** ggml uploads a tensor in one copy and sizes the staging buffer to match, and stable-diffusion.cpp reads each tensor whole into a per-thread buffer that keeps the size of the largest one until loading ends. Valight now uploads tensors above the cap in pieces of that size, and `sdcpp_patch/apply_stream_load.py` makes sd.cpp read and upload big tensors in pieces of `SD_LOAD_CHUNK_MB` (64). All three changes together, HiDream v2 at 1024 px, 12 steps:
+
+| | ggml / sd.cpp as they are | With the RAM diet |
+|---|---|---|
+| While loading: program memory (RSS) / GTT | 1.49 GB / 1.19 GB | 0.37 GB / 0.07 GB |
+| While loading: free RAM | 3.57 GB | 5.83 GB |
+| While sampling: free RAM | 4.6 GB | 5.82 GB |
+| Lowest free RAM in the run | 3.47 GB | 5.77 GB |
+| Seconds per step / whole run | 4.71 / 125 s | 4.71 / 122 s |
+
+  Pictures stay bit-identical (HiDream, Juggernaut, Qwen-Image-2.1). Qwen-Image-2.1's lowest free RAM goes 5.2 → 5.7 GB.
 - **Where system RAM goes otherwise:** a running `sd-cli` holds 0.2-0.6 GB of its own, `llama-server` about 0.15 GB; a card overflow from an untiled 1024 px SDXL decode on the im2col path took 4.5 GB; quantizing a 622M-parameter table during `-M convert` took 4 GB.
 
 LLM check of the same build (`docs/c_test_2026-11-23.log`), Qwen3-8B Q4_K_M:

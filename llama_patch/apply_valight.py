@@ -56,7 +56,9 @@ hooks = [
     ("ggml_backend_vk_buffer_free_buffer", "valight_unmark_buffer(buffer);"),
     ("ggml_backend_vk_buffer_clear", "valight_unmark_buffer(buffer);"),
     ("ggml_backend_vk_buffer_memset_tensor", "valight_on_write(buffer, tensor, offset, size);"),
-    ("ggml_backend_vk_buffer_set_tensor", "valight_on_write(buffer, tensor, offset, size);"),
+    # (also: tensors bigger than GGML_VK_VALIGHT_STAGING_MB are uploaded in pieces, so the staging buffer stays small)
+    ("ggml_backend_vk_buffer_set_tensor",
+     "valight_on_write(buffer, tensor, offset, size); if (valight_chunked_write(buffer, tensor, data, offset, size)) { return; }"),
     ("ggml_backend_vk_buffer_set_tensor_2d", "valight_on_write(buffer, tensor, offset, " + WN + ");"),
     ("ggml_backend_vk_buffer_set_tensor_n",
      "for (size_t vi = 0; vi < n_tensors; vi++) { valight_on_write(tensors[vi]->buffer, tensors[vi], offsets[vi], sizes[vi]); }"),

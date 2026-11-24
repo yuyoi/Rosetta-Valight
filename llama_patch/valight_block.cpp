@@ -672,7 +672,7 @@ static bool valight_try_mul_mat_id(ggml_backend_vk_context * ctx, vk_context & s
 // (HiDream's 1.2 GB token embedding) pins that much system RAM for the whole run. Called after every synchronize,
 // when no transfer is pending: staging buffers above GGML_VK_VALIGHT_STAGING_MB (default 64; 0 keeps ggml's
 // behaviour) are released, and the next transfer makes a new one of the size it needs.
-static void valight_trim_staging(ggml_backend_vk_context * ctx) {
+static size_t valight_staging_cap() {
     static const size_t cap = [] {
         if (getenv("GGML_VK_VALIGHT") == nullptr) {
             return (size_t) 0;
@@ -680,6 +680,30 @@ static void valight_trim_staging(ggml_backend_vk_context * ctx) {
         const char * e = getenv("GGML_VK_VALIGHT_STAGING_MB");
         return (size_t) (e && *e ? std::max(0, atoi(e)) : 64) << 20;
     }();
+    return cap;
+}
+
+// Loading: a tensor bigger than the cap goes up in pieces of that size, so the staging buffer never grows to the
+// tensor's size in the first place (ggml uploads a tensor in one copy and sizes the staging buffer to match).
+static bool valight_chunked_write(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    const size_t cap = valight_staging_cap();
+    if (cap == 0 || size <= cap) {
+        return false;
+    }
+    ggml_backend_vk_buffer_context * buf_ctx = (ggml_backend_vk_buffer_context *) buffer->context;
+    vk_buffer buf = buf_ctx->dev_buffer;
+    if (buf->memory_property_flags & vk::MemoryPropertyFlagBits::eHostVisible) {
+        return false;   // mapped memory: ggml copies straight into it, no staging
+    }
+    const size_t base = vk_tensor_offset(tensor) + tensor->view_offs + offset;
+    for (size_t done = 0; done < size; done += cap) {
+        ggml_vk_buffer_write(buf, base + done, (const uint8_t *) data + done, std::min(cap, size - done));
+    }
+    return true;
+}
+
+static void valight_trim_staging(ggml_backend_vk_context * ctx) {
+    const size_t cap = valight_staging_cap();
     if (cap == 0) {
         return;
     }

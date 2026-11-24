@@ -99,9 +99,9 @@ Switches (environment variables):
 | `GGML_VK_VALIGHT_NO_FUSE_ADD` | unset | `1` = the 1-token matvec doesn't fold in the residual add |
 | `GGML_VK_VALIGHT_NO_FA` | unset | `1` = flash attention stays on llama.cpp's shader |
 | `GGML_VK_VALIGHT_NO_FA_TILES` | unset | `1` = that shader keeps llama.cpp's tile shapes |
-| `GGML_VK_VALIGHT_STAGING_MB` | 64 | upload buffers in system RAM above this size are released after loading; `0` = keep them (ggml's behaviour) |
+| `GGML_VK_VALIGHT_STAGING_MB` | 64 | cap for upload buffers in system RAM: bigger tensors go up in pieces, and bigger buffers are released after loading; `0` = ggml's behaviour |
 
-Two things keep work on the card and out of system RAM (see "System RAM" in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)): Valight releases ggml's upload buffer after loading, and for stable-diffusion.cpp set `GGML_VK_REUSE_BUFFERS=0` when a model is close to filling the card.
+Three things keep work on the card and out of system RAM (see "System RAM" in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)): Valight caps and releases ggml's upload buffer; `sdcpp_patch/apply_stream_load.py` makes stable-diffusion.cpp load big tensors in pieces (`SD_LOAD_CHUNK_MB`, default 64); and for stable-diffusion.cpp set `GGML_VK_REUSE_BUFFERS=0` when a model is close to filling the card. On an 8 GB host HiDream-O1's lowest free RAM went from 3.5 to 5.8 GB, and Flux at 1024 px fits one 8 GB card.
 
 Supported weights: q4_K, q6_K, IQ3_S (2D, rows divisible by 64). Everything else, and the token embedding, runs stock. On first use each eligible weight is reordered in place on the GPU into Valight's layout; that takes a few seconds once per load. Weights that are overwritten, reloaded or streamed later (stable-diffusion.cpp offloading) are noticed through hooks on every buffer write and reordered again.
 
@@ -121,6 +121,7 @@ Keep the model loaded (`sd-server`, not one `sd-cli` run per image), otherwise l
 - Pin `--flash-attn on --conv-direct on`. The default `auto` times both at every start and, on a busy machine, sometimes picks the slow path: a different picture for the same seed, sampling 14-17 % slower, and (conv2d off) an untiled 1024 px SDXL decode that spills GBs into system RAM.
 - Skip `--vae-tiling` up to ~1 Mpx if it fits. When you do tile (SDXL at 1024 px, several images per run), add `--vae-tile-size 640 --vae-tile-overlap 0.25`: the default (256 px tiles, half overlap) decodes every pixel about 4 times.
 - For Anima / Qwen-Image / Wan, apply `sdcpp_patch/apply_wan_vae_slice.py`, which makes VAE decode on single images ~2.3x faster on any GPU.
+- On hosts with little RAM, apply `sdcpp_patch/apply_stream_load.py` too: models load in 64 MB pieces instead of whole tensors.
 
 ### Test it yourself
 

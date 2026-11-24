@@ -36,6 +36,9 @@ layout(std430, binding = 1) restrict readonly buffer BX { vec4 x4[]; };
 layout(std430, binding = 2) restrict readonly buffer BS { vec4 xs4[]; };   // per-32 sums of x
 #endif
 layout(std430, binding = BIND_Y) restrict writeonly buffer BY { float y[]; };
+#ifdef FUSE_ADD   // MUL_MAT + ADD fusion (1 token, llama.cpp's residual add): y = A x + r
+layout(std430, binding = 3) restrict readonly buffer BR { float addend[]; };
+#endif
 
 #ifdef MUL_MAT_ID
 // MoE (ggml MUL_MAT_ID), few tokens: one workgroup row (y) per (token, expert slot) pair, NCOLS = 1.
@@ -146,7 +149,11 @@ void main() {
 #ifdef MUL_MAT_ID
             if (row < p.m) y[slot * p.ds1 + tok * p.ds2 + row] = ex < 0 ? 0.0 : s;
 #else
+#ifdef FUSE_ADD
+            if (row < p.m && col0 + c < p.n) y[(col0 + c) * p.ystride + row] = s + addend[(col0 + c) * p.ystride + row];
+#else
             if (row < p.m && col0 + c < p.n) y[(col0 + c) * p.ystride + row] = s;
+#endif
 #endif
         }
     }

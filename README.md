@@ -14,7 +14,7 @@ Valight fills that gap: one RX 470 gets to about **70 % of an RTX 3060's chat sp
 
 | Qwen3-8B Q4_K_M | Stock llama.cpp | **Valight** | Change |
 |---|---|---|---|
-| Chat (tg128) | 27.3 t/s | **33.0 t/s** | +21 % |
+| Chat (tg128) | 27.3 t/s | **33.5 t/s** | +23 % |
 | Prompt (pp512) | 179 t/s | **245 t/s** | +37 % |
 | 8 chats at once (generation) | 48 t/s | **97 t/s** | 2.0x |
 | 16 chats at once | 46 t/s | **109 t/s** | 2.4x |
@@ -96,6 +96,7 @@ Switches (environment variables):
 | `GGML_VK_VALIGHT_NO_IQ3` | unset | `1` = IQ3_S stays stock |
 | `GGML_VK_VALIGHT_MM_MIN` / `_INT8_MIN` | 48 / 8 | token count where the GEMM / int8 path takes over |
 | `GGML_VK_VALIGHT_NO_BINOP` | unset | `1` = element-wise add / mul stay stock |
+| `GGML_VK_VALIGHT_NO_FUSE_ADD` | unset | `1` = the 1-token matvec doesn't fold in the residual add |
 | `GGML_VK_VALIGHT_NO_FA` | unset | `1` = flash attention stays on llama.cpp's shader |
 | `GGML_VK_VALIGHT_NO_FA_TILES` | unset | `1` = that shader keeps llama.cpp's tile shapes |
 

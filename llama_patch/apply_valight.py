@@ -30,9 +30,10 @@ insert_before(mm, block)
 log = 'VK_LOG_DEBUG("ggml_vk_mul_mat(" << src0 << ", " << src1 << ", " << dst << ")");'
 insert_after(log, "\n    if (valight_try_mul_mat(ctx, subctx, cgraph, node_idx)) {\n        return;\n    }")
 
-# 3. no bias-add fusion for MUL_MATs that Valight runs
+# 3. bias / residual-add fusion into MUL_MATs that Valight runs: only the single-ADD, 1-token case that Valight's
+#    fused matvec handles (q4_K / q6_K); anything else Valight runs is not fused
 fuse = "if ((ops.size() == 2 || ops.size() == 3) && ops.begin()[0] == GGML_OP_MUL_MAT && ops.begin()[1] == GGML_OP_ADD) {"
-insert_after(fuse, "\n        if (valight_wants(ctx, cgraph->nodes[node_idx])) {\n            return false;\n        }")
+insert_after(fuse, "\n        if (valight_wants(ctx, cgraph->nodes[node_idx]) && !(ops.size() == 2 && valight_can_fuse_add(ctx, cgraph->nodes[node_idx]))) {\n            return false;\n        }")
 
 # 3b. MoE: Valight first in ggml_vk_mul_mat_id, and no ADD_ID / MUL fusion into MUL_MAT_IDs that Valight runs
 logid = 'VK_LOG_DEBUG("ggml_vk_mul_mat_id(" << src0 << ", " << src1 << ", " << src2 << ", " << dst << ")");'

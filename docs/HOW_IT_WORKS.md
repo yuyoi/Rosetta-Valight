@@ -21,6 +21,14 @@ Stock llama.cpp gives each superblock of a q4_K row to a few lanes, so neighbour
 
 Result: 1.27-1.38x stock at 1 token for q4_K, 1.48x for q6_K (242 GB/s on the 511 MB output layer), about 2x at 4 tokens.
 
+**Fused residual add.** Stock llama.cpp folds the residual ADD after a 1-token matvec into the matvec; Valight had to turn that fusion off. The `-DFUSE_ADD` variant adds the residual in the matvec's last step, so a chat token runs 72 fewer dispatches (+1.5 % chat speed on Qwen3-8B). `GGML_VK_VALIGHT_NO_FUSE_ADD=1` turns it off.
+
+**Where a chat token goes now** (Qwen3-8B Q4_K_M, one RX 470, 29.9 ms per token). The big matvecs read at 206-241 GB/s, against about 242 GB/s that a plain read reaches on this card (269 on paper). Of the ~10 ms over an ideal "weights at full bandwidth" token:
+- ~5 ms goes to ~580 small dispatches per token (norms, adds, RoPE, KV writes, decode attention);
+- ~2 ms goes to an f16 `attn_v` in that file (stock f16 matvec, 142 GB/s; standard Q4_K_M files use q6_K there);
+- ~1 ms goes to the small 1024-row matvecs, which are launch-bound;
+- ~1.6 ms goes to the 2-core host.
+
 ## 2. GEMM for prompts: three tries
 
 | Try | Idea | 512 tokens, q4_K 4096×14336 | Why it stopped |
@@ -98,6 +106,9 @@ These VAEs are video VAEs with causal 3D convolutions: each conv sees the curren
 - **`--disable-segmented-compute`** for Anima: no change. The "82 graphs per step" in the perf log are GPU submits, not segments.
 - **Attention micro-benchmarks.** Polaris drops its memory clock to 300 MHz when the cores are busy but memory looks quiet, so a short benchmark ends up timing the memory clock instead of the kernel. The attention kernel looked no faster than stock in a micro-benchmark and was 1.4x inside Anima. Tile shapes tuned on random data looked 1.2-1.33x and gave 1.06x on real tensors. Measure in the real pipeline (`GGML_VK_PERF_LOGGER=1`).
 - **16 keys per attention tile**: 2 waves per SIMD instead of 3, 2x slower. Two row blocks per workgroup (8 waves) has the same problem.
+- **A conv2d kernel in the GEMM v3 style** (implicit im2col into LDS, 2 channels per lane): bit-exact, but 1.8-2.0 TFLOPS against 2.1-2.4 for stock's tiled conv. Wider pixel tiles made it worse, and big VAE planes were far worse (64-byte runs across huge channel planes). Stock's conv2d is already a good fit for this card.
+- **Gate + up + SwiGLU as one matvec dispatch**: two dispatches saved per layer, but 0.6 % slower than the fused residual add alone. A workgroup streaming two matrices loses more parallelism than the saved launches are worth.
+- **A small draft model for speculative decoding** (Qwen3-0.6B drafting for Qwen3-8B on one card): slower, 30.9 → 25.7 t/s. The draft's forward pass is mostly launch latency. A model's own MTP head does win (+19 % on a 35B MoE).
 
 ## Credits
 

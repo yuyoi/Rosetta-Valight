@@ -8,6 +8,8 @@ G="glslc --target-env=vulkan1.2 -O"
 # --- loaded by the patched llama.cpp ---
 $G -DXSUM_IN_KERNEL -DLLAMA_BINDINGS -o valight_q4k.spv mv_q4k_rpl.comp                    # matvec, 1-8 tokens
 $G -DXSUM_IN_KERNEL -DLLAMA_BINDINGS -o valight_q6k.spv mv_q6k_rpl.comp
+$G -DXSUM_IN_KERNEL -DLLAMA_BINDINGS -DFUSE_ADD -o valight_q4k_add.spv mv_q4k_rpl.comp      # matvec + residual add (1 token)
+$G -DXSUM_IN_KERNEL -DLLAMA_BINDINGS -DFUSE_ADD -o valight_q6k_add.spv mv_q6k_rpl.comp
 $G -o valight_repack.spv valight_repack.comp                                               # one-time weight reorder
 $G -DLLAMA_BINDINGS -o valight_mm_q4k.spv mm3_q4k_rpl.comp                                 # GEMM, prompts
 $G -DLLAMA_BINDINGS -o valight_mm_q6k.spv mm3_q6k_rpl.comp

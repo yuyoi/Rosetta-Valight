@@ -41,6 +41,30 @@ Stock flattens out at ~48 t/s from 4 chats up; Valight keeps climbing. With `GGM
 
 A first version used 2 waves for every batch size: prompts the same, but 8 and 16 chats dropped to 80 / 97 t/s. That's why 2 waves only starts at 64 tokens.
 
+**Fused residual add** (later on 2026-11-23). Same card and model, the build before vs with it:
+- tg128: 32.98 → **33.49 t/s**;
+- 1 chat in batched-bench: 31.6 → 32.1;
+- prompts and 4 / 8 chats unchanged (248 / 81.8 / 97.4);
+- chat-path perplexity 8.9926 → 8.9928: the RMS norm after the add now sums on its own instead of through stock's fused add-and-norm path.
+
+Where the time goes (perf logger):
+
+| Per chat token (29.9 ms) | GPU time | Reads at |
+|---|---|---|
+| q4_K gate / up, 12288 x 4096 (72 calls) | 9.1 ms | 224 GB/s |
+| q4_K q / o, 4096 x 4096 (72) | 3.4 ms | 206 GB/s |
+| q4_K + q6_K down (36) | 5.6 ms | 219-227 GB/s |
+| f16 `attn_v` in this file (36) | 2.1 ms | 142 GB/s (stock f16 matvec) |
+| q6_K output layer | 2.1 ms | 241 GB/s |
+| norms, adds, RoPE, KV writes, GLU, decode attention | ~5 ms | launch-bound |
+
+| Per 512-token prompt (2.07 s) | Share | Speed |
+|---|---|---|
+| q4_K int8 GEMM | 75 % | 3.7-4.0 TFLOPS-equivalent |
+| q6_K GEMM (f32 path) | 15 % | 2.8 TFLOPS |
+| masked prompt attention (stock + tiles) | 3.7 % | 2.0 TFLOPS |
+| f16 `attn_v` GEMM | 3.7 % | 2.0 TFLOPS |
+
 ## Flux.1-schnell in stable-diffusion.cpp, one card
 
 stable-diffusion.cpp commit `532d2c1` (2026-11-15) with the same patch (`apply_valight.py` on the stable-diffusion.cpp folder). `flux1-schnell` q4_K gguf, t5xxl Q8_0, 1024 × 1024, 4 steps, cfg 1. `sd-server` kept running so the model stays loaded; the diffusion model on one RX 470, the text encoder and VAE on a second card. Times per image after the first, same prompts and seeds:

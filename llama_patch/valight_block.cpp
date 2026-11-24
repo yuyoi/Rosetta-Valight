@@ -39,6 +39,9 @@ struct valight_dev {
     std::vector<uint32_t> spv_binop;
     vk_pipeline binop;              // fast f32 ADD / MUL (same shape, row bias, per-plane value)
     bool binop_on = false;
+    std::vector<uint32_t> spv_q4k_add, spv_q6k_add;
+    vk_pipeline q4k_add, q6k_add;    // matvec + residual ADD (llama.cpp's MUL_MAT + ADD fusion, 1 token)
+    bool add_fuse_on = false;
     std::vector<uint32_t> spv_fa, spv_kvf;
     vk_pipeline fa[2][2], kvf[2];    // flash attention, row per lane ([D = 64, 128][1 / fa_rb row blocks]) + K/V to f32
     uint32_t fa_rb[2] = { 6, 3 };   // row blocks of 64 per workgroup in the big variant (12 waves)
@@ -213,6 +216,12 @@ static valight_dev * valight_get(ggml_backend_vk_context * ctx) {
                     J.iq3 = true;
                     valight_iq3_on = true;
                 }
+                if (getenv("GGML_VK_VALIGHT_NO_FUSE_ADD") == nullptr &&
+                    valight_read_spv(d + "/valight_q4k_add.spv", J.spv_q4k_add) && valight_read_spv(d + "/valight_q6k_add.spv", J.spv_q6k_add)) {
+                    valight_make_pipe(ctx->device, J.q4k_add, "valight_q4k_add", J.spv_q4k_add, 4, sizeof(valight_push), { 1, 1, 8, 512 });
+                    valight_make_pipe(ctx->device, J.q6k_add, "valight_q6k_add", J.spv_q6k_add, 4, sizeof(valight_push), { 1, 1, 8, 512 });
+                    J.add_fuse_on = true;
+                }
                 if (getenv("GGML_VK_VALIGHT_NO_BINOP") == nullptr && valight_read_spv(d + "/valight_binop.spv", J.spv_binop)) {
                     valight_make_pipe(ctx->device, J.binop, "valight_binop", J.spv_binop, 3, sizeof(valight_binop_push), {});
                     J.binop_on = true;
@@ -240,9 +249,9 @@ static valight_dev * valight_get(ggml_backend_vk_context * ctx) {
                 }
                 J.tmp = ggml_vk_create_buffer_device(ctx->device, (size_t) 16 << 20);
                 J.ok = true;
-                GGML_LOG_INFO("Valight: on for %s (q4_K + q6_K matvec%s%s%s%s%s%s, kernels from %s)\n", ctx->device->name.c_str(),
+                GGML_LOG_INFO("Valight: on for %s (q4_K + q6_K matvec%s%s%s%s%s%s%s, kernels from %s)\n", ctx->device->name.c_str(),
                               J.mm ? " + GEMM" : "", J.moe ? " + MoE" : "", J.mmq ? " + int8 GEMM" : "", J.iq3 ? " + IQ3_S" : "",
-                              J.binop_on ? " + add/mul" : "", J.fa_on ? " + attention" : "", dir);
+                              J.binop_on ? " + add/mul" : "", J.add_fuse_on ? " + fused residual add" : "", J.fa_on ? " + attention" : "", dir);
             } else {
                 GGML_LOG_WARN("Valight: GGML_VK_VALIGHT=%s but the .spv files are missing there, staying stock\n", dir);
             }
@@ -278,9 +287,21 @@ static bool valight_call_ok(const ggml_tensor * src1, const ggml_tensor * dst) {
     return src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && ggml_is_contiguous(dst);
 }
 
-// used by the fusion check: never fuse a bias add into a MUL_MAT that Valight will run
+// used by the fusion check: a bias / residual add can only be fused into a MUL_MAT that Valight runs when Valight has
+// the fused kernel (q4_K / q6_K, 1 token, one ADD); otherwise the fusion is skipped
 static bool valight_wants(const ggml_backend_vk_context * ctx, const ggml_tensor * node) {
     return node->op == GGML_OP_MUL_MAT && valight_on(ctx) && valight_weight_ok(ctx, node->src[0]) && valight_call_ok(node->src[1], node);
+}
+
+static bool valight_can_fuse_add(const ggml_backend_vk_context * ctx, const ggml_tensor * node) {
+    bool on;
+    {
+        std::lock_guard<std::mutex> lock(valight_mutex);
+        auto it = valight_devs.find(ctx->device.get());
+        on = it != valight_devs.end() && it->second.ok && it->second.add_fuse_on;
+    }
+    return on && (node->src[0]->type == GGML_TYPE_Q4_K || node->src[0]->type == GGML_TYPE_Q6_K) &&
+           node->src[1]->ne[1] * node->src[1]->ne[2] * node->src[1]->ne[3] == 1;
 }
 
 // reorder a weight (2D, or 3D MoE experts) in place, a range of whole 64-row bands at a time through the 16 MB tmp
@@ -441,6 +462,7 @@ static bool valight_try_fa(ggml_backend_vk_context * ctx, vk_context & subctx, c
     return true;
 }
 
+
 static bool valight_try_mul_mat(ggml_backend_vk_context * ctx, vk_context & subctx, const struct ggml_cgraph * cgraph, int node_idx) {
     ggml_tensor * dst = cgraph->nodes[node_idx];
     const ggml_tensor * src0 = dst->src[0];
@@ -456,7 +478,9 @@ static bool valight_try_mul_mat(ggml_backend_vk_context * ctx, vk_context & subc
         std::lock_guard<std::mutex> lock(valight_mutex);
         done = valight_marked(key.first, key.second);
     }
-    if (!valight_call_ok(src1, dst) || ctx->num_additional_fused_ops != 0) {
+    const bool fuse_add = ctx->num_additional_fused_ops == 1 && cgraph->nodes[node_idx + 1]->op == GGML_OP_ADD &&
+                          valight_can_fuse_add(ctx, dst);
+    if (!valight_call_ok(src1, dst) || (ctx->num_additional_fused_ops != 0 && !fuse_add)) {
         if (done) {
             GGML_ABORT("Valight: %s is reordered but this MUL_MAT (src1 %s, contiguous %d, fused %d) cannot use the Valight kernel",
                        src0->name, ggml_type_name(src1->type), (int) ggml_is_contiguous(src1), (int) ctx->num_additional_fused_ops);
@@ -473,6 +497,17 @@ static bool valight_try_mul_mat(ggml_backend_vk_context * ctx, vk_context & subc
     const valight_push pc = { m, k, (uint32_t) (src1->nb[1] / 4), (uint32_t) (dst->nb[1] / 4), n };
     vk_subbuffer dB = ggml_vk_tensor_subbuffer(ctx, src1);
     vk_subbuffer dD = ggml_vk_tensor_subbuffer(ctx, dst);
+    if (fuse_add) {
+        // MUL_MAT + ADD (residual), 1 token: the matvec adds the other operand and writes the ADD's result
+        const ggml_tensor * add = cgraph->nodes[node_idx + 1];
+        const ggml_tensor * bias = add->src[0] == dst ? add->src[1] : add->src[0];
+        vk_subbuffer dO = ggml_vk_tensor_subbuffer(ctx, add);
+        vk_subbuffer dR = ggml_vk_tensor_subbuffer(ctx, bias);
+        vk_pipeline & pipe = q6 ? J->q6k_add : J->q4k_add;
+        ggml_pipeline_request_descriptor_sets(ctx, pipe, 1);
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipe, { dA, dB, dO, dR }, pc, { (m + 63) / 64, 1, 1 });
+        return true;
+    }
     if (src0->type == GGML_TYPE_IQ3_S) {
         // IQ3_S: ghost-table matvec for every token count (chunks of 8; no IQ3 GEMM yet)
         const uint32_t nc = std::min<uint32_t>(n, 8);

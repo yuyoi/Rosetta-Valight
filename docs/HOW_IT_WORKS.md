@@ -112,6 +112,7 @@ These VAEs are video VAEs with causal 3D convolutions: each conv sees the curren
 - **16 keys per attention tile**: 2 waves per SIMD instead of 3, 2x slower. Two row blocks per workgroup (8 waves) has the same problem.
 - **A conv2d kernel in the GEMM v3 style** (implicit im2col into LDS, 2 channels per lane): bit-exact, but 1.8-2.0 TFLOPS against 2.1-2.4 for stock's tiled conv. Wider pixel tiles made it worse, and big VAE planes were far worse (64-byte runs across huge channel planes). Stock's conv2d is already a good fit for this card.
 - **Gate + up + SwiGLU as one matvec dispatch**: two dispatches saved per layer, but 0.6 % slower than the fused residual add alone. A workgroup streaming two matrices loses more parallelism than the saved launches are worth.
+- **A split-key kernel for chat decode attention** (1 token, long KV cache: workgroups of 256 keys, every GQA head of a kv head riding along, a merge pass). It was exact, and +1-4 % at 2k context, but slower than stock at 8k (21-22 vs 25-27 t/s on Qwen3-8B). Two lessons along the way: one lane per key read the 2 KB-strided cache rows badly, and a merge pass that walks the chunks with one dependent load each is pure latency. Stock's decode shader stays.
 - **A small draft model for speculative decoding** (Qwen3-0.6B drafting for Qwen3-8B on one card): slower, 30.9 → 25.7 t/s. The draft's forward pass is mostly launch latency. A model's own MTP head does win (+19 % on a 35B MoE).
 
 ## Credits

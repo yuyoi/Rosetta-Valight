@@ -124,7 +124,36 @@ Images keep the same composition and content; int8 inputs change fine detail (PS
 - Anima: q4_K matmuls 51 %, attention 28 % (before the attention kernel).
 - Juggernaut: q4_K matmuls 38 %, convolutions 24.5 %, attention 13 %, element-wise ops were 13 % before the add/mul kernel.
 
-**Determinism:** Juggernaut XL is not bit-identical run to run even in stock ggml with Valight off (1 run in 3 differs in fine texture). Anima and Flux are bit-identical run to run.
+**Determinism:** every model is bit-identical run to run, with or without Valight, as long as sd.cpp picks the same code paths. Its default `--flash-attn auto` / `--conv-direct auto` times both variants at each start, and on a loaded 2-core host the result flips: in 29 starts, flash attention came out off 4 times and conv2d direct off 3 times. Each flip changes the picture for the same seed (Juggernaut's "1 run in 3 differs" was exactly the conv2d-off runs). It also costs speed: without flash attention Valight's attention kernel is skipped (Juggernaut 1024 px 4.93 → 5.64 s/it, Anima 5.82 → 6.81 s/it). With conv2d im2col an untiled 1024 px SDXL decode spills ~4.5 GB into system RAM (640 px tiles stay flat, 12.9 s instead of 9.5 s). Pin `--flash-attn on --conv-direct on`.
+
+**1024 × 1024 seamless textures** (`--circular`, Juggernaut XL, `sd-cli` with 4 images per run, three other cards busy on the same 2-core host):
+
+| | Sampling | VAE decode per image |
+|---|---|---|
+| Stock, q8_0, default tiling | 6.77 s/it | 24.4 s |
+| Valight, q8_0, default tiling | 5.64 s/it | 21.4 s |
+| Valight, q4_K, default tiling | 4.93 s/it | 21.5 s |
+| Valight, q4_K, 640 px tiles at 0.25 overlap | 4.93 s/it | **9.5 s** |
+
+From these rates a 4-image, 28-step job works out to 856 → 591 s (1.45x). VAE tiling against the untiled decode of the same latent: default (256 px, 0.5 overlap, 64 tiles) 41.0 dB in 21.3 s; 640 px at 0.25 (4 tiles) 48.3 dB in 9.5 s; untiled 7.6 s. Untiled 1024 px only holds for the first decode of a process: the second one finds too little free VRAM and sd.cpp falls back to 512 px tiles at 0.5 overlap (21.5 s). Anima's VAE has no such limit at 1024 px (4.4 s + 3.6 s for two decodes, untiled).
+
+**Bigger models, and two cards in one job** (2026-11-24, same build, 1024 × 1024, q4_K files, one or two RX 470 8 GB):
+
+| Model | Cards | Seconds per step | Steps | Whole picture, cold start | VRAM peak |
+|---|---|---|---|---|---|
+| Qwen-Image-2.1 (7B) + turbo LoRA | 1 | 23.8 | 8 | 340-353 s | 6.2-6.9 GB |
+| Qwen-Image-2.1, base (two passes per step) | 1 | 42.0 | 20 | 971 s | 6.4 GB |
+| Flux.1-dev (12B) | 2, layer split | 22.2 | 20 | 562 s | 6.1 / 5.2 GB |
+| HiDream-O1-Image-Dev (8B, pixel space) | 1 | 5.0 (stock 6.9-7.15) | 28 | 191-210 s | 4.4-5.3 GB |
+| HiDream-O1-Image-Dev at 2048 × 2048 | 1 | 29.6 | 28 | 958 s | 5.9 GB |
+
+- **Layer split** (sd.cpp `--backend "all=Vulkan0,diffusion=Vulkan0&Vulkan1,te=Vulkan1" --params-backend te=disk`, with `GGML_VK_VISIBLE_DEVICES=5,2`) works with Valight on both cards. Flux schnell 512 px: 5.18 s/step on one card, 5.31 s/step split (2.5 % cost), bit-identical picture. Flux at 1920 × 1088 split: 53.1 s/step.
+- **One 8 GB card stops at 896 px for Flux** (768 px 11.2 s/step, 896 px 15.6 s/step). At 1024 px weights plus work space pass the card and sd.cpp streams weight segments from disk inside each step: 59 s, then 553 s per step. Such a run does not die cleanly on SIGTERM; its queued GPU work keeps the card busy for a couple of minutes.
+- **Qwen-Image-2.1, stock against Valight** (1024 px, one card, turbo LoRA): 31.6 s/step stock, 27.3 with Valight minus its attention kernel, **23.8 with all of it (1.33x)**. The attention kernel runs that op 1.64x faster at 4096 rows × 4172 keys, 32 heads of 128. Where a step goes with Valight on (per-op GPU profile): q4_K matmuls 55 % at about 3.9-4.0 TFLOPS, attention 21 %, the LoRA applied at runtime about 11 % (its bf16 matmuls 7.6 % plus scaling), VAE and the rest 13 %. Without the LoRA the same model runs 21.1 s/step.
+- **Qwen-Image-2.1 kept loaded** (`sd-server`, model on one card, text encoder and VAE on a second: `--backend "all=Vulkan0,te=Vulkan1,vae=Vulkan1" --auto-fit off`): 330 s for the first request, **210 s warm** (sampling 191.5 s, decode 17.7 s; a new prompt adds 0.5 s). VRAM 5.1 / 4.9 GB. Two traps: with the VAE on the model's card every warm request took 431-439 s (the decode crawled at 227 s on an overfull card, and about 1 GB of weights reloaded per request); and server APIs ignore `<lora:...>` prompt tags, so the LoRA has to go in the request's `lora` field or the base model runs with turbo settings and returns a dark, hazy picture without any error.
+- **Qwen-Image-2.1's VAE** asks for 9.5 GB untiled at 1024 px: always pass `--vae-tiling --vae-tile-size 640 --vae-tile-overlap 0.25` (23.6 s). About 95 s of each cold run is loading the text encoder and model from a hard disk.
+- **HiDream-O1 Dev** needs its flash sampler for a clean picture (`--sampling-method lcm --eta 7.5 --flow-shift 1.0 --extra-sample-args "noise_scale_start=7.5,noise_scale_end=7.5,noise_clip_std=2.5"`); plain Euler gives a harsh, etched look. Open: with q4_K the clean style shows a fine grid at the 32 px patch size, with Valight on or off.
+- **Converting on a small host:** `sd-cli -M convert --type q4_K` also quantizes 1-D tensors and edge layers. For HiDream keep them with `--tensor-type-rules "layernorm=bf16,final_layer=bf16,t_embedder=bf16,embed_tokens=bf16"`; leaving the 622M-parameter token table alone also drops the converter from 4 GB of RAM to under 1.3 GB.
 
 LLM check of the same build (`docs/c_test_2026-11-23.log`), Qwen3-8B Q4_K_M:
 - Perplexity: 9.3570 → 9.3564 on the prompt path, 8.9926 → 8.9926 on the chat path.

@@ -113,9 +113,10 @@ cmake -B build -DSD_VULKAN=ON && cmake --build build -j
 GGML_VK_VALIGHT=/path/to/Rosetta-Valight/kernels ./build/bin/sd-server --diffusion-model flux1-schnell-q4_k.gguf ...
 ```
 
-Keep the model loaded (`sd-server`, not one `sd-cli` run per image), otherwise loading and reordering eat the gain. Three more image tips:
+Keep the model loaded (`sd-server`, not one `sd-cli` run per image), otherwise loading and reordering eat the gain. More image tips:
 - Convert SDXL / Anima files to q4_K (`sd-cli -M convert --type q4_K`) so their transformer layers take Valight's int8 path.
-- Skip `--vae-tiling` up to ~1 Mpx if it fits.
+- Pin `--flash-attn on --conv-direct on`. The default `auto` times both at every start and, on a busy machine, sometimes picks the slow path: a different picture for the same seed, sampling 14-17 % slower, and (conv2d off) an untiled 1024 px SDXL decode that spills GBs into system RAM.
+- Skip `--vae-tiling` up to ~1 Mpx if it fits. When you do tile (SDXL at 1024 px, several images per run), add `--vae-tile-size 640 --vae-tile-overlap 0.25`: the default (256 px tiles, half overlap) decodes every pixel about 4 times.
 - For Anima / Qwen-Image / Wan, apply `sdcpp_patch/apply_wan_vae_slice.py`, which makes VAE decode on single images ~2.3x faster on any GPU.
 
 ### Test it yourself

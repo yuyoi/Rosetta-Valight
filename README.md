@@ -147,6 +147,7 @@ GGML_VK_VALIGHT=/path/to/Rosetta-Valight/kernels GGML_VK_DISABLE_HOST_VISIBLE_VI
 - Pixal3D's published flow files are bf16, which a Polaris card runs on the CPU. Convert them once with `trellis_tools/gguf_requant.cpp` (build line in its header): `gguf_requant in.gguf out.gguf q8_0`, or `q4_K` for the int8 kernel (faster, smaller, slightly different models).
 - On a host with 8 GB of RAM the compiler runs out of memory on one 87 MB generated file (`mul_mm.comp.cpp` needs about 3 GB). `trellis_tools/shader_asm.py` turns it into assembler source, which builds in seconds.
 - With several cards, pin the process to one (`DRI_PRIME=pci-0000_07_00_0 MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE=1` for the card at PCI 07:00.0): the mesh step picks a card by itself.
+- `trellis_tools/decimate_fast.patch` (`patch -p1 < decimate_fast.patch` in trellis.cpp) speeds up the mesh decimation at the end, which on a small CPU behind a x1 riser is a big part of the export: 191 s -> 73 s for a 13M-face Pixal3D 1024 mesh, 65 s -> 28 s at 512. It builds the edge list from the adjacency the code already has instead of a hash map, and reads the mesh back through cached memory. Same edge set; only exact cost ties break differently, so the mesh is equivalent, not bit-identical (292,749 against 292,694 faces).
 
 ### Test it yourself
 

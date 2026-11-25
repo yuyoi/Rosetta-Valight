@@ -1,0 +1,71 @@
+--- a/src/decimate_qem_vk.cpp
++++ b/src/decimate_qem_vk.cpp
+@@ -108,6 +108,15 @@
+             (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
+             (f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) mt_host = i;
+     }
++    // The staging buffer is also READ by the CPU: the mesh comes back through it every round. The first
++    // host-visible type is usually write-combined (uncached), where CPU reads crawl, so take a cached
++    // coherent host type when the device has one (same results; RX 470: readback 10.5 s -> 0.4 s at 4M faces).
++    for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
++        const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
++                                           VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
++        if ((mp.memoryTypes[i].propertyFlags & want) == want &&
++            !(mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) { mt_host = i; break; }
++    }
+     if (mt_dev == UINT32_MAX || mt_host == UINT32_MAX) return false;
+ 
+     // 64-bit atomics: shaderBufferInt64Atomics for atomicMin(prop[...]) and shaderInt64 for the
+@@ -289,20 +298,40 @@
+       for (int f = 0; f < F; ++f) for (int k = 0; k < 3; ++k) { int v = faces[3*f+k]; v2f[cur[v]++] = f; } }
+ 
+     // --- unique undirected edges (e0<e1) + boundary vertices (edge used by a single face) ---
+-    std::unordered_map<uint64_t,int> ecount;
+-    ecount.reserve((size_t)F * 2);
+-    auto ekey = [](int a, int b) -> uint64_t { if (a > b) { int t=a; a=b; b=t; } return ((uint64_t)(uint32_t)a << 32) | (uint32_t)b; };
+-    for (int f = 0; f < F; ++f) {
+-        int a = faces[3*f], b = faces[3*f+1], c = faces[3*f+2];
+-        ecount[ekey(a,b)]++; ecount[ekey(b,c)]++; ecount[ekey(c,a)]++;
+-    }
++    // Read straight off the vertex -> face adjacency above instead of a hash map of all 3F face edges:
++    // every face edge belongs to its smaller vertex e0; per vertex the few e1 candidates are sorted in
++    // place and counted (count 1 = boundary edge). Same edge set and counts, no per-edge heap nodes to
++    // build and free (RX 470 host, Celeron: 76 s + ~28 s of freeing -> 15 s over a 13M-face decimation).
++    // Edges now come in (e0, e1) order instead of hash order, which only changes how exact cost ties
++    // are broken. A face holding a vertex twice is listed twice under it (adjacent entries in v2f,
++    // which is filled in face order) and is taken once, so every face edge is counted exactly once.
+     std::vector<int32_t> boundary((size_t)V, 0);
+     std::vector<int32_t> edges;                        // E*2, packed (e0,e1) with e0<e1
+-    edges.reserve(ecount.size() * 2);
+-    for (auto& kv : ecount) {
+-        int a = (int)(kv.first >> 32), b = (int)(kv.first & 0xffffffffu);
+-        if (kv.second == 1) { boundary[a] = boundary[b] = 1; }
+-        edges.push_back(a); edges.push_back(b);
++    edges.reserve((size_t)F * 3);                      // E <= 3F; usually about 1.5F
++    std::vector<int32_t> cand;
++    cand.reserve(64);
++    for (int v = 0; v < V; ++v) {
++        cand.clear();
++        int prev = -1;
++        for (int i = off[v]; i < off[v + 1]; ++i) {
++            const int f = v2f[i];
++            if (f == prev) continue;
++            prev = f;
++            const int t[3] = { faces[3*f], faces[3*f+1], faces[3*f+2] };
++            for (int k = 0; k < 3; ++k) {
++                const int x = t[k], y = t[(k + 1) % 3];
++                const int lo = x < y ? x : y, hi = x < y ? y : x;
++                if (lo == v) cand.push_back(hi);
++            }
++        }
++        if (cand.size() > 1) std::sort(cand.begin(), cand.end());
++        for (size_t i = 0, n = cand.size(); i < n;) {
++            size_t j = i + 1;
++            while (j < n && cand[j] == cand[i]) ++j;
++            if (j - i == 1) { boundary[v] = boundary[cand[i]] = 1; }
++            edges.push_back(v); edges.push_back(cand[i]);
++            i = j;
++        }
+     }
+     const int E = (int)edges.size() / 2;
+ 

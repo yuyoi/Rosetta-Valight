@@ -178,6 +178,31 @@ LLM check of the same build (`docs/c_test_2026-11-23.log`), Qwen3-8B Q4_K_M:
 - tg128: 27.3 → 32.9 t/s.
 - 8 / 16 chats: 97 / 109 t/s, unchanged. With `GGML_VK_VALIGHT_NO_INT8=1` the images are near-identical to stock (47-53 dB), at the slower f32 GEMM's speed. Only q4_K weights get the speed-up so far: q8_0 and f16 models (most SDXL files) run at stock speed. One card alone also works (text encoder streamed from disk), but at 1024 px the VAE pushes the diffusion model out of VRAM every image.
 
+## Image to 3D: trellis.cpp, one card (2026-11-25)
+
+[trellis.cpp](https://github.com/pwilkin/trellis.cpp) (TRELLIS.2 and Pixal3D on ggml, commit `7c600c6`) takes the same patch: `python3 apply_valight.py <trellis.cpp>/thirdparty valight_block.cpp`. One RX 470 8 GB on a x1 riser, Celeron G3900, 8 GB of RAM, Q8_0 flow files, 12 steps, one test picture, same seed:
+
+| | Stock | Valight, same Q8_0 files | Valight, flows requantized to q4_K |
+|---|---|---|---|
+| TRELLIS.2 at 512, whole run (picture to textured GLB) | 766 s | **577 s** (1.33x) | **556 s** (1.38x) |
+| - rough shape flow (4096 tokens) | 228.2 s | 140.9 s (1.62x) | 119.6 s (1.91x) |
+| - fine shape flow (3079 tokens) | 143.5 s | 94.7 s (1.52x) | 80.5 s (1.78x) |
+| - texture flow | 86.4 s | 57.0 s (1.52x) | 48.4 s (1.79x) |
+| Pixal3D at 512 (shape only), whole run | 474 s | **344 s** (1.38x) | not run |
+| Pixal3D at 1024 with texture, whole run | 2615 s (44 min) | **1726 s (29 min)** (1.51x) | **1520 s (25 min)** (1.72x) |
+| - fine shape flow at 1024 (11,330 tokens) | 907.2 s | 481.7 s (1.88x) | 410.1 s (2.21x) |
+| - texture flow at 1024 | 546.0 s | 291.4 s (1.87x) | 247.2 s (2.21x) |
+| - peak card memory at 1024 | 6.5 GB | 6.6 GB | 5.9 GB |
+
+- **Where it comes from:** attention. trellis.cpp hands K/V to flash attention as bf16 with a padding mask; `fa_rpl` now takes bf16 and runs that op 2.8x faster than the stock scalar shader (10.5 s to 3.7 s per step in both TRELLIS.2 shape flows). The Q8_0 matmuls stay stock and are then the biggest share (43-55 % of a flow step). Requantizing the flow files to q4_K puts them on the int8 kernel: another 1.18x on every flow, and the files shrink by almost half (Pixal3D: 1.48 to 0.78 GB each; about 3 minutes per file on the Celeron, from the Q8_0 file, no Python). The mesh export after the flows (about 4 minutes) is CPU and mesh work that Valight does not touch.
+- **Not bit-identical.** Per forward pass the output statistics match stock to 4 decimals, but the kernel sums in a different order. TRELLIS.2 at 512 ended with 3183 active voxels against 3184; the visible side of the model matches and the unseen back side comes out differently, about what a neighbouring seed does. Both Pixal3D runs kept the same voxels and token counts and look alike from all sides. The q4_K files change more: 2-5 % more or fewer voxels after the rough stage (3260 against 3184, 2502 against 2619) and per-pass statistics that drift in the second decimal. The models from the one test picture are clean and the front matches; details on the unseen side differ again. That is one picture: judge q4_K on your own material before making it the default.
+- **Riser trap: the 256 MB window.** ggml-vulkan asks for CPU-visible card memory first. Without resizable BAR that is a 256 MB heap, and when more is asked of it than fits, the kernel places the buffer in system RAM, where the card reaches it at the riser's speed (an ADD that moves 48 MB took 93 ms). Stock trellis.cpp loses 32.5 s per run to one decoder graph this way; with `GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1` that graph takes 0.42 s. Valight's own scratch buffers (80 MB) used to sit in that window and pushed whole graphs out (a 10 s flow pass took over 5 minutes); they now ask for plain card memory. Both TRELLIS.2 columns above were run with the switch; the Pixal3D stock column was not, so about 32 s of each Pixal3D gap is the switch and not Valight. The switch changes nothing in llama.cpp (Qwen3-8B: 248 / 33.4 t/s with and without it, stock 180 / 27.3 both ways) or in stable-diffusion.cpp with Flux schnell at 512 px (same picture, 57.7 against 58.6 s); it matters for programs that create and free work buffers per graph, as trellis.cpp does.
+- **System RAM at 1024:** lowest free RAM in the Pixal3D 1024 run was 2.7 GB with Valight against 1.5 GB stock on the same 8 GB host (one run each, not isolated).
+- **Building on 8 GB of RAM:** one generated file (`mul_mm.comp.cpp`, 87 MB of shader tables) needs about 3 GB to compile. Turning it into assembler source with the same symbols and assembling it instead takes 12 s and almost no RAM.
+- The published Pixal3D flow files keep their weights as bf16, which a card without bf16 shader support runs on the CPU (306 s per step instead of 19 s). Convert them to Q8_0 first.
+
+Regression check of the scratch-buffer change on the other two engines (same day, same card): llama.cpp perplexity 9.3621 / 8.9928 with it and with the build before it, pp512 248.4 and tg128 33.4 t/s, 16 chats at once 108.9 t/s; stable-diffusion.cpp returns the bit-identical Flux picture.
+
 ## Qwen3.6-35B-A3B MoE Q4_K, split over 4 cards (`-ngl 99`, `-t 1`)
 
 | | Stock | Valight | Change |

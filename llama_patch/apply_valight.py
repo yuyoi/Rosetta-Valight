@@ -22,9 +22,17 @@ def insert_after(anchor, text):
     s = s.replace(anchor, anchor + text)
 
 
-# 1. the Valight block, right before ggml_vk_mul_mat
+# 1. the Valight block, right before ggml_vk_mul_mat (before its "static", in ggml versions that have one there)
 mm = "void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {"
-insert_before(mm, block)
+assert s.count(mm) == 1, ("anchor count", mm, s.count(mm))
+at = s.index(mm)
+if s[:at].endswith("static "):
+    at -= len("static ")
+# ggml versions that define ggml_backend_buffer_is_vk further down need it declared before the block
+isvk = "static bool ggml_backend_buffer_is_vk(ggml_backend_buffer_t buffer)"
+if isvk + " {" in s[at:] and isvk not in s[:at]:
+    block = isvk + ";\n" + block
+s = s[:at] + block + s[at:]
 
 # 2. ggml_vk_mul_mat: Valight first
 log = 'VK_LOG_DEBUG("ggml_vk_mul_mat(" << src0 << ", " << src1 << ", " << dst << ")");'

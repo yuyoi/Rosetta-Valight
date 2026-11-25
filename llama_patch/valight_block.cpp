@@ -163,6 +163,13 @@ static void valight_make_pipe(vk_device & device, vk_pipeline & p, const std::st
     ggml_vk_create_pipeline_func(device, p, spv.size() * 4, spv.data(), "main", nparams, { 1, 1, 1 }, spec, true, false, 0);
 }
 
+// Valight's scratch buffers go to plain card memory. ggml's default asks for CPU-visible card memory first; without
+// resizable BAR that is a 256 MB window, and scratch buffers parked in it push the program's own work buffers out to
+// system RAM (GTT). Behind a PCIe x1 riser every op on such a buffer then runs at the link's speed (seen at 16-100x slower).
+static vk_buffer valight_scratch(vk_device & device, size_t size) {
+    return ggml_vk_create_buffer_check(device, size, vk::MemoryPropertyFlagBits::eDeviceLocal);
+}
+
 static valight_dev * valight_get(ggml_backend_vk_context * ctx) {
     std::lock_guard<std::mutex> lock(valight_mutex);
     valight_dev & J = valight_devs[ctx->device.get()];
@@ -201,7 +208,7 @@ static valight_dev * valight_get(ggml_backend_vk_context * ctx) {
                     valight_make_pipe(ctx->device, J.quant, "valight_quant", J.spv_quant, 3, sizeof(valight_quant_push), {});
                     valight_make_pipe(ctx->device, J.mmq_q4k, "valight_mmq_q4k", J.spv_mmq_q4k, 4, sizeof(valight_push), { 1, 8, 4, 256 });
                     valight_make_pipe(ctx->device, J.mmq_q4k_w2, "valight_mmq_q4k_w2", J.spv_mmq_q4k, 4, sizeof(valight_push), { 1, 8, 2, 128 });
-                    J.qscratch = ggml_vk_create_buffer_device(ctx->device, (size_t) 32 << 20);
+                    J.qscratch = valight_scratch(ctx->device, (size_t) 32 << 20);
                     J.mmq = true;
                     const char * imin = getenv("GGML_VK_VALIGHT_INT8_MIN");
                     if (imin && *imin) {
@@ -246,10 +253,10 @@ static valight_dev * valight_get(ggml_backend_vk_context * ctx) {
                     }
                     valight_make_pipe(ctx->device, J.kvf[0], "valight_kvf_64", J.spv_kvf, 2, sizeof(valight_kvf_push), { 16 });
                     valight_make_pipe(ctx->device, J.kvf[1], "valight_kvf_128", J.spv_kvf, 2, sizeof(valight_kvf_push), { 32 });
-                    J.fascratch = ggml_vk_create_buffer_device(ctx->device, (size_t) 32 << 20);
+                    J.fascratch = valight_scratch(ctx->device, (size_t) 32 << 20);
                     J.fa_on = true;
                 }
-                J.tmp = ggml_vk_create_buffer_device(ctx->device, (size_t) 16 << 20);
+                J.tmp = valight_scratch(ctx->device, (size_t) 16 << 20);
                 J.ok = true;
                 GGML_LOG_INFO("Valight: on for %s (q4_K + q6_K matvec%s%s%s%s%s%s%s, kernels from %s)\n", ctx->device->name.c_str(),
                               J.mm ? " + GEMM" : "", J.moe ? " + MoE" : "", J.mmq ? " + int8 GEMM" : "", J.iq3 ? " + IQ3_S" : "",
@@ -400,7 +407,7 @@ static bool valight_try_fa(ggml_backend_vk_context * ctx, vk_context & subctx, c
         return false;
     }
     if (q->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || k->type != v->type ||
-        (k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_F32)) {
+        (k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_BF16)) {
         return false;
     }
     const int64_t D = q->ne[0], N = q->ne[1], H = q->ne[2], B = q->ne[3], KV = k->ne[1], HK = k->ne[2];
@@ -460,7 +467,8 @@ static bool valight_try_fa(ggml_backend_vk_context * ctx, vk_context & subctx, c
             for (int which = 0; which < 2; which++) {
                 const ggml_tensor * t = which ? v : k;
                 const valight_kvf_push kp = { (uint32_t) KV, (uint32_t) (t->nb[1] / 4), (uint32_t) (t->nb[2] / 4),
-                                              (uint32_t) (b * t->nb[3] / 4), hk0, t->type == GGML_TYPE_F32 ? 1u : 0u, (uint32_t) KVP, 0 };
+                                              (uint32_t) (b * t->nb[3] / 4), hk0,
+                                              t->type == GGML_TYPE_F32 ? 1u : t->type == GGML_TYPE_BF16 ? 2u : 0u, (uint32_t) KVP, 0 };
                 const uint32_t gx = (uint32_t) std::min<int64_t>((KVP * D / 4 + 255) / 256, 128);
                 ggml_pipeline_request_descriptor_sets(ctx, J->kvf[pi], 1);
                 ggml_vk_dispatch_pipeline(ctx, subctx, J->kvf[pi], { which ? dV : dK, which ? sV : sK }, kp, { gx, nh, 1 });

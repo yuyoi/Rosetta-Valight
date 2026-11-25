@@ -1,5 +1,5 @@
 #version 450
-// Copy K or V (f16 or f32, any row / head strides) to plain f32 [head - hk0][key][D] for fa_rpl.comp, KVP keys per
+// Copy K or V (f16, bf16 or f32: f32in = 0, 2, 1; any row / head strides) to plain f32 [head - hk0][key][D] for fa_rpl.comp, KVP keys per
 // head: rows from KV up are zeros, so the attention kernel can read whole tiles without bounds checks.
 // Workgroup y = head in this chunk; x walks key * D/4 with a grid stride. D4 is a spec constant (a shift, no divide).
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
@@ -23,9 +23,14 @@ void main() {
         const uint a = src_head + key * p.s1;
         vec4 v = vec4(0.0);
         if (key >= p.KV) {
-        } else if (p.f32in != 0u) {
+        } else if (p.f32in == 1u) {
             const uint b = a + d * 4u;
             v = vec4(uintBitsToFloat(s[b]), uintBitsToFloat(s[b + 1u]), uintBitsToFloat(s[b + 2u]), uintBitsToFloat(s[b + 3u]));
+        } else if (p.f32in == 2u) {
+            // bf16 = the top 16 bits of an f32, two per word
+            const uint b = a + d * 2u;
+            const uint w0 = s[b], w1 = s[b + 1u];
+            v = vec4(uintBitsToFloat(w0 << 16), uintBitsToFloat(w0 & 0xFFFF0000u), uintBitsToFloat(w1 << 16), uintBitsToFloat(w1 & 0xFFFF0000u));
         } else {
             const uint b = a + d * 2u;
             v = vec4(unpackHalf2x16(s[b]), unpackHalf2x16(s[b + 1u]));

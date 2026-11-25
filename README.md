@@ -47,6 +47,15 @@ Smaller MoE (OLMoE-1B-7B, one card): prompts +21 %, chat +8 %, 16 chats at once 
 
 (Anima and Juggernaut use q4_K files plus the settings in [docs/BENCHMARKS.md](docs/BENCHMARKS.md). The Flux row was measured before the attention kernel.)
 
+**And image to 3D:** the same patch works in [trellis.cpp](https://github.com/pwilkin/trellis.cpp) (TRELLIS.2 and Pixal3D). One RX 470 on a riser, picture to textured model:
+
+| Whole run | Stock | Valight | Valight + q4_K flow files |
+|---|---|---|---|
+| TRELLIS.2, 512 | 766 s | **577 s** | 556 s |
+| Pixal3D, 1024 with texture | 44 min | **29 min** | 25 min |
+
+(The flow stages alone run 1.5-1.9x faster, 1.8-2.2x with q4_K files; the mesh export at the end is untouched. Results are equivalent but not bit-identical, and q4_K changes them more: see the benchmarks page.)
+
 Full tables, caveats and the 3060 comparison: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 **Where it does not help:** prompt reading is still about 6-8x slower than an RTX 3060 (Polaris has no tensor cores and no fp16 maths), and 8 GB per card limits single-card models to about 8B. Bigger models split across cards the usual llama.cpp way.
@@ -122,6 +131,22 @@ Keep the model loaded (`sd-server`, not one `sd-cli` run per image), otherwise l
 - Skip `--vae-tiling` up to ~1 Mpx if it fits. When you do tile (SDXL at 1024 px, several images per run), add `--vae-tile-size 640 --vae-tile-overlap 0.25`: the default (256 px tiles, half overlap) decodes every pixel about 4 times.
 - For Anima / Qwen-Image / Wan, apply `sdcpp_patch/apply_wan_vae_slice.py`, which makes VAE decode on single images ~2.3x faster on any GPU.
 - On hosts with little RAM, apply `sdcpp_patch/apply_stream_load.py` too: models load in 64 MB pieces instead of whole tensors.
+
+### trellis.cpp (image to 3D)
+
+Tested at trellis.cpp commit `7c600c6` (2026-11-24) with its ggml submodule:
+
+```bash
+cd trellis.cpp
+python3 /path/to/Rosetta-Valight/llama_patch/apply_valight.py thirdparty /path/to/Rosetta-Valight/llama_patch/valight_block.cpp
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=ON && cmake --build build -j
+GGML_VK_VALIGHT=/path/to/Rosetta-Valight/kernels GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1 ./build/trellis-cli picture.png model.glb --models DIR --gpu 0 --res 512
+```
+
+- `GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1` is ggml's own switch and helps the stock program too: without it one decoder step sits in system RAM behind the riser and takes 32 s instead of 0.4 s.
+- Pixal3D's published flow files are bf16, which a Polaris card runs on the CPU. Convert them once with `trellis_tools/gguf_requant.cpp` (build line in its header): `gguf_requant in.gguf out.gguf q8_0`, or `q4_K` for the int8 kernel (faster, smaller, slightly different models).
+- On a host with 8 GB of RAM the compiler runs out of memory on one 87 MB generated file (`mul_mm.comp.cpp` needs about 3 GB). `trellis_tools/shader_asm.py` turns it into assembler source, which builds in seconds.
+- With several cards, pin the process to one (`DRI_PRIME=pci-0000_07_00_0 MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE=1` for the card at PCI 07:00.0): the mesh step picks a card by itself.
 
 ### Test it yourself
 

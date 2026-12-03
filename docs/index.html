@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Faster llama.cpp on AMD RX 470 / RX 580 (Polaris) | Rosetta Valight</title>
+<meta name="description" content="Rosetta Valight: free Vulkan kernels that make llama.cpp faster on AMD RX 470, 480, 570 and 580 (Polaris) mining cards. +23% chat, +37% prompts, 2.4x with 16 chats, same answers. Also stable-diffusion.cpp and trellis.cpp.">
+<meta name="keywords" content="RX 580 llama.cpp, RX 470 LLM, RX 570 local LLM, RX 580 AI, Polaris llama.cpp, gfx803 llama.cpp, mining card LLM, llama.cpp Vulkan AMD, RX 580 stable diffusion, RX 470 mining rig AI, Mesa RADV llama.cpp, old GPU LLM">
+<link rel="icon" type="image/png" href="img/hexgirl_icon.png">
+<link rel="canonical" href="https://yuyoi.github.io/Rosetta-Valight/">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Rosetta Valight: faster llama.cpp on RX 470 / RX 580 mining cards">
+<meta property="og:description" content="Vulkan kernels for AMD Polaris: +23% chat, +37% prompts, 2.4x with 16 chats at once, same answers. Tested on real RX 470 mining cards.">
+<meta property="og:url" content="https://yuyoi.github.io/Rosetta-Valight/">
+<meta property="og:image" content="https://yuyoi.github.io/Rosetta-Valight/img/hexgirl_icon.png">
+<meta name="twitter:card" content="summary">
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"SoftwareSourceCode","name":"Rosetta Valight","description":"Vulkan compute kernels and a llama.cpp hook that speed up LLM inference on AMD RX 470/480/570/580 (Polaris) graphics cards.","url":"https://yuyoi.github.io/Rosetta-Valight/","codeRepository":"https://github.com/yuyoi/Rosetta-Valight","programmingLanguage":["GLSL","C++","Python"],"runtimePlatform":"Linux, Vulkan (Mesa RADV)","license":"https://opensource.org/licenses/MIT"}
+</script>
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"FAQPage","mainEntity":[
+{"@type":"Question","name":"Can an RX 580 or RX 470 run a local LLM?","acceptedAnswer":{"@type":"Answer","text":"Yes. llama.cpp's Vulkan backend runs on AMD Polaris cards. An 8 GB card holds models up to about 8B on its own, and bigger models split across several cards. Valight makes chat about 23 % faster and prompts about 37 % faster on the same card."}},
+{"@type":"Question","name":"How fast is llama.cpp on an RX 470?","acceptedAnswer":{"@type":"Answer","text":"On one RX 470 8 GB with Qwen3-8B Q4_K_M: 27.3 tokens/s chat and 179 tokens/s prompt with stock llama.cpp, 33.5 and 245 with Valight. With 16 chats at once it goes from 46 to 109 tokens/s."}},
+{"@type":"Question","name":"How does an RX 470 compare with an RTX 3060 for LLMs?","acceptedAnswer":{"@type":"Answer","text":"With Valight one RX 470 reaches about 70 % of an RTX 3060's chat speed (against public 3060 numbers), close to what its memory bandwidth allows. Prompt reading is still about 6-8x slower, because Polaris has no tensor cores and no fp16 maths."}},
+{"@type":"Question","name":"Does Valight change the model's answers?","acceptedAnswer":{"@type":"Answer","text":"No. It uses the same GGUF files. Perplexity matches stock llama.cpp to 4 decimals on the chat path (8.9926 both) and within 0.003 % on the int8 prompt path."}},
+{"@type":"Question","name":"What do I need to run it?","acceptedAnswer":{"@type":"Answer","text":"Linux with Mesa RADV, glslc and a llama.cpp checkout at commit 374d90a. A Python script patches llama.cpp's Vulkan backend, and one environment variable switches Valight on or off in the same binary. It is tested on the RX 470; other Polaris cards use the same chip family."}}
+]}
+</script>
+<style>
+:root{--bg:#f6f6f3;--paper:#fff;--fg:#17181a;--muted:#5c5f63;--rule:#d6d7d2;--bar:#17181a;--bar-fg:#f6f6f3;--accent:#0b7a4b;--term:#05080c;--term-ink:#39ff88}
+@media (prefers-color-scheme:dark){:root{--bg:#121314;--paper:#1b1c1e;--fg:#ececea;--muted:#a3a6aa;--rule:#2e3033;--bar:#ececea;--bar-fg:#121314;--accent:#3dd48a}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.6 "Helvetica Neue",Arial,sans-serif}
+.wrap{max-width:920px;margin:0 auto;padding:0 16px}
+header{padding:40px 0 24px;text-align:center}
+header img.hero{width:160px;height:160px}
+h1{font-size:2rem;line-height:1.2;margin:16px 0 8px}
+.lede{color:var(--muted);font-size:1.1rem;margin:0 auto;max-width:660px}
+.term{display:inline-block;margin:20px 0 0;background:var(--term);color:var(--term-ink);font:700 1rem/1.3 Consolas,"Courier New",monospace;padding:10px 16px;border-radius:4px;letter-spacing:.04em;max-width:100%}
+.cta{display:flex;gap:12px;justify-content:center;flex-wrap:wrap;margin:24px 0 8px}
+.btn{display:inline-block;padding:12px 18px;border-radius:6px;background:var(--accent);color:#fff;text-decoration:none;font-weight:700}
+.btn.alt{background:transparent;color:var(--fg);border:2px solid var(--fg)}
+h2{background:var(--bar);color:var(--bar-fg);font-size:1rem;letter-spacing:.08em;text-transform:uppercase;padding:8px 12px;margin:40px 0 16px}
+h3{font-size:1.05rem;margin:20px 0 4px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px}
+.card{background:var(--paper);border:1px solid var(--rule);border-radius:6px;padding:14px 16px}
+.card b{display:block;margin-bottom:4px;font-size:1.15rem}
+.card span{color:var(--muted);font-size:.95rem}
+.tablewrap{overflow-x:auto}
+table{border-collapse:collapse;width:100%;background:var(--paper);font-size:.95rem}
+th,td{border:1px solid var(--rule);padding:6px 10px;text-align:left;font-variant-numeric:tabular-nums}
+th{background:var(--bg)}
+ol li,ul li{margin:6px 0}
+code{font-family:Consolas,"Courier New",monospace;font-size:.95em;overflow-wrap:anywhere}
+pre{background:var(--term);color:#e6e6e6;padding:12px 14px;border-radius:4px;overflow-x:auto;font:.9rem/1.45 Consolas,"Courier New",monospace}
+footer{color:var(--muted);font-size:.9rem;padding:40px 0;border-top:1px solid var(--rule);margin-top:40px}
+a{color:var(--accent)}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+<img class="hero" src="img/hexgirl_icon.png" alt="Rosetta badge">
+<h1>Faster llama.cpp on AMD RX 470 / RX 580 mining cards</h1>
+<p class="lede">Rosetta Valight is a set of Vulkan compute kernels and a small hook into llama.cpp's Vulkan backend for AMD Polaris cards: RX 470, RX 480, RX 570 and RX 580. Same model files, same answers, more tokens per second.</p>
+<div class="term">STATUS: WORKS ON REAL RX 470 CARDS</div>
+<div class="cta">
+<a class="btn" href="https://github.com/yuyoi/Rosetta-Valight">Get it on GitHub</a>
+<a class="btn alt" href="https://github.com/yuyoi/Rosetta-Valight/blob/main/docs/BENCHMARKS.md">Full benchmarks</a>
+</div>
+</header>
+
+<h2>What it does</h2>
+<div class="grid">
+<div class="card"><b>+23 % chat</b><span>Qwen3-8B Q4_K_M on one RX 470: 27.3 to 33.5 tokens/s.</span></div>
+<div class="card"><b>+37 % prompts</b><span>Prompt reading 179 to 245 tokens/s, with an int8 GEMM built for GCN.</span></div>
+<div class="card"><b>2.4x with 16 chats</b><span>Many chats at once on one card: 46 to 109 tokens/s.</span></div>
+<div class="card"><b>Same answers</b><span>Perplexity 8.9926 stock and Valight. Same GGUF files, one switch to turn it off.</span></div>
+<div class="card"><b>Images 1.4-1.8x</b><span>Also patches stable-diffusion.cpp: Anima 87 to 49 s, Juggernaut XL 82 to 57 s per image.</span></div>
+<div class="card"><b>Image to 3D</b><span>trellis.cpp: a textured Pixal3D 1024 model in 29 min instead of 44.</span></div>
+</div>
+
+<h2>Why mining cards</h2>
+<p>Ethereum mining was limited by memory bandwidth, and so is LLM chat: every new token reads the whole model once. Mining rigs were bought and tuned for exactly that, and now RX 470 and RX 580 cards sell second-hand for next to nothing, because gamers don't want them and stock AI software only used about half their bandwidth. With Valight one RX 470 reaches about 70 % of an RTX 3060's chat speed (against public 3060 numbers), close to the 75 % its memory bandwidth allows. Four of them run a 35B MoE model within about 10 % of two RTX 3060s.</p>
+
+<h2>Numbers</h2>
+<div class="tablewrap"><table>
+<tr><th>One RX 470 8 GB, Qwen3-8B Q4_K_M</th><th>Stock llama.cpp</th><th>Valight</th><th>Change</th></tr>
+<tr><td>Chat (tg128)</td><td>27.3 t/s</td><td><b>33.5 t/s</b></td><td>+23 %</td></tr>
+<tr><td>Prompt (pp512)</td><td>179 t/s</td><td><b>245 t/s</b></td><td>+37 %</td></tr>
+<tr><td>8 chats at once</td><td>48 t/s</td><td><b>97 t/s</b></td><td>2.0x</td></tr>
+<tr><td>16 chats at once</td><td>46 t/s</td><td><b>109 t/s</b></td><td>2.4x</td></tr>
+<tr><td>Qwen3.6-35B-A3B MoE over 4 cards, chat</td><td>26.7 t/s</td><td><b>30.1 t/s</b></td><td>+12 %</td></tr>
+<tr><td>Same MoE, prompt (pp512)</td><td>215 t/s</td><td><b>249 t/s</b></td><td>+16 %</td></tr>
+</table></div>
+<p>Linux, Mesa RADV, Sapphire RX 470 8 GB mining cards. Image, 3D and multi-card tables are on the <a href="https://github.com/yuyoi/Rosetta-Valight/blob/main/docs/BENCHMARKS.md">benchmarks page</a>.</p>
+
+<h2>What you need</h2>
+<ul>
+<li>An AMD RX 470, 480, 570 or 580 (Polaris). Tested on the RX 470; the others use the same chip family.</li>
+<li>Linux with Mesa RADV (Vulkan), <code>glslc</code> (shaderc) and a llama.cpp checkout at commit <code>374d90a</code>.</li>
+<li>Models in q4_K, q6_K or IQ3_S. Everything else still runs, just stock.</li>
+</ul>
+<pre>cd llama.cpp && git checkout 374d90a
+python3 ../Rosetta-Valight/llama_patch/apply_valight.py . ../Rosetta-Valight/llama_patch/valight_block.cpp
+cmake -B build -DGGML_VULKAN=ON && cmake --build build -j
+LL=$PWD ../Rosetta-Valight/kernels/build.sh
+GGML_VK_VALIGHT=../Rosetta-Valight/kernels ./build/bin/llama-server -m model.gguf -ngl 99</pre>
+<p>Full steps, switches and the stable-diffusion.cpp and trellis.cpp builds are in the <a href="https://github.com/yuyoi/Rosetta-Valight#use-it">README</a>.</p>
+
+<h2>Limits</h2>
+<ul>
+<li>Prompt reading is still about 6-8x slower than an RTX 3060: Polaris has no tensor cores and no fp16 maths.</li>
+<li>8 GB per card keeps single-card models to about 8B. Bigger models split across cards the usual llama.cpp way.</li>
+<li>Only the RX 470 is tested, and only on Linux.</li>
+</ul>
+
+<h2>Questions</h2>
+<h3>Can an RX 580 run a local LLM?</h3>
+<p>Yes. llama.cpp's Vulkan backend runs on Polaris. An 8 GB card holds models up to about 8B, and Valight makes chat about 23 % faster on it.</p>
+<h3>Does Valight change the answers?</h3>
+<p>No. Perplexity matches stock llama.cpp to 4 decimals on the chat path, and the int8 prompt path is within 0.003 %.</p>
+<h3>Do I need new model files?</h3>
+<p>No. Valight reorders the weights on the card when the model loads, in a few seconds, and leaves the GGUF file alone.</p>
+
+<footer>Free and open source (MIT). Builds on llama.cpp and ggml (MIT, their authors) and also patches stable-diffusion.cpp and trellis.cpp. Not affiliated with AMD. More projects on the <a href="https://yuyoi.github.io/">Rosetta hub</a>. Built by JSW and Claude.</footer>
+</div>
+</body>
+</html>

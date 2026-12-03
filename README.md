@@ -1,4 +1,6 @@
-# Rosetta Valight: fast LLM kernels for old mining cards
+# Rosetta Valight: faster llama.cpp on AMD RX 470 / RX 580 mining cards (Polaris, Vulkan)
+
+*RX 470 / RX470 · RX 480 / RX480 · RX 570 / RX570 · RX 580 / RX580 · AMD Polaris (gfx803, GCN 4) · llama.cpp Vulkan backend · Mesa RADV · local LLM, stable-diffusion.cpp, image to 3D*
 
 **Valight** makes llama.cpp run much faster on **RX 470 / 480 / 570 / 580 (Polaris)** cards, the 8 GB mining cards that fill second-hand markets for next to nothing. It's a set of Vulkan compute kernels and a small hook into llama.cpp's Vulkan backend. Same model files and same answers, just more tokens per second.
 

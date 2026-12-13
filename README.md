@@ -160,6 +160,10 @@ GGML_VK_VALIGHT=/path/to/Rosetta-Valight/kernels GGML_VK_DISABLE_HOST_VISIBLE_VI
 - Mining cards often ship with a memory overclock in their VBIOS (2100 MHz on ours, about 269 GB/s). That's good for chat speed. Run a VRAM test anyway: one of our six cards had memory errors at 2100 MHz, passed short tests at 2000 but hung after ~25 min of LLM load there, and runs clean at 1750.
 - The CPU barely matters once the model is on the card, but a 2-core Celeron does cost ~15 % chat speed when it's busy with something else.
 - Several llama-servers on a host with little RAM: use `--cache-ram 0` and `-t 1`.
+- **Try `GGML_VK_ALLOW_GRAPHICS_QUEUE=1`.** It's a stock llama.cpp switch: the work goes to the card's graphics queue instead of a compute-only queue. On RADV + Polaris that made the many small steps of a token cheaper: a 35B MoE on three cards went from 46.3 to 50.7 t/s, same output.
+- **Model on a USB stick or HDD, and less RAM than the model?** By default the token-embedding table stays memory-mapped on that disk and gets read a row at a time while you chat (we counted ~700 disk reads per 800 tokens; the first answer ran at 31 t/s instead of 46). Load with `-lm none` (newer llama.cpp; older builds: `--no-mmap`). The table then sits in RAM, and loading got faster too (~1 min instead of ~7 here).
+- **On x1 risers, use `-bs` (`--backend-sampling`).** The card picks the next word, so the ~1 MB list of scores never crosses the riser: +11 to +24 % in our tests. The server switches it off by itself for grammar / JSON requests.
+- **For one chat, fewer cards is faster** if the model fits: every hop between cards costs time. The 35B MoE: 34.5 t/s on four cards, 38.8 on three.
 
 ## License
 

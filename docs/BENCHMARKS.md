@@ -214,6 +214,24 @@ Regression check of the scratch-buffer change on the other two engines (same day
 
 Card power while generating: about 89 W average per card, 155 W peak. For comparison, the same model on two RTX 3060 12 GB (llama.cpp) chats at about 33 t/s.
 
+## Qwen3.6-35B-A3B MoE, one chat: 27.7 -> 50.5 t/s (2026-12-13)
+
+Same model file, RX 470 8 GB cards on Gen2 x1 risers, a 2-core Celeron host, llama-server, one chat, 400-token story, greedy, `-fa off -b 32 -ub 32 -t 2`.
+
+| Step | Writing speed |
+|---|---|
+| Release build, four cards | 27.7 t/s |
+| Development kernels: the shared expert and the delta-net prep steps folded into fewer GPU jobs | 30.9 t/s |
+| + `-bs` (the card picks the word, no score list over the riser) | 34.5 t/s |
+| Three cards instead of four | 38.8 t/s |
+| More folding (recurrent state, short conv, gated norm, residual add): 645 GPU jobs per token, was ~1,350 | 46.3 t/s |
+| + `GGML_VK_ALLOW_GRAPHICS_QUEUE=1` | 50.7 t/s |
+| + `-lm none` (the embedding table in RAM, not read off the USB disk) | **50.5 t/s**, from the first answer on |
+
+Checks: each step was compared with the one before. The setting rows give the same greedy text on three prompts; the kernel rows are exact or within rounding (KL divergence 0.001 or less over two 512-token chunks).
+
+The development kernels are **not in this repo yet**. They'll land once they're frozen. One of them (reading the delta-net state straight from its cache) still gives wrong results when the embedding table is moved onto a card with `-ot`, so it isn't ready. The three settings work on the current release as they are.
+
 ## Qwen3-8B IQ3_S, one card
 
 Requantized from Q4_K_M with `llama-quantize --allow-requantize` (no importance matrix), 3.5 GB.

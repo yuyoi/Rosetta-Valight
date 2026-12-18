@@ -1,0 +1,101 @@
+diff --git a/src/dgl/models/dit.cpp b/src/dgl/models/dit.cpp
+index 670a36b..ebc3dd0 100644
+--- a/src/dgl/models/dit.cpp
++++ b/src/dgl/models/dit.cpp
+@@ -1,3 +1,4 @@
++#include <cstdlib>
+ #include "dgl/models/dit.h"
+ 
+ #include <algorithm>
+@@ -297,6 +298,30 @@ namespace sd::dgl::models {
+                 }
+             }
+         }
++        // Valight i2v: frame masks give every token of a latent frame the same timestep. Send one per
++        // frame so LTX AdaLN runs on frames, not tokens (per-token modulation needed ~3.5 GB per
++        // graph segment on 8 GB cards). ltxv.hpp broadcasts it over each frame. SD_LTX_FRAME_TIMESTEPS=0 disables.
++        const char* frame_env = std::getenv("SD_LTX_FRAME_TIMESTEPS");
++        if (frames > 1 && !(frame_env && frame_env[0] == '0')) {
++            const int64_t per_frame = width * height;
++            bool uniform            = true;
++            for (int64_t t = 0; t < frames && uniform; ++t) {
++                for (int64_t k = 1; k < per_frame; ++k) {
++                    if (video_timesteps[t * per_frame + k] != video_timesteps[t * per_frame]) {
++                        uniform = false;
++                        break;
++                    }
++                }
++            }
++            if (uniform) {
++                std::vector<float> frame_timesteps(static_cast<size_t>(frames));
++                for (int64_t t = 0; t < frames; ++t) {
++                    frame_timesteps[t] = video_timesteps[t * per_frame];
++                }
++                LOG_DEBUG("LTXAV: %lld per-frame video timesteps instead of %lld per-token", (long long)frames, (long long)(frames * per_frame));
++                return frame_timesteps;
++            }
++        }
+         return video_timesteps;
+     }
+ 
+diff --git a/src/model/diffusion/ltxv.hpp b/src/model/diffusion/ltxv.hpp
+index 15be61d..6a67fbd 100644
+--- a/src/model/diffusion/ltxv.hpp
++++ b/src/model/diffusion/ltxv.hpp
+@@ -125,6 +125,19 @@ namespace LTXV {
+         }
+     };
+ 
++    // Valight i2v: modulation with one row per latent frame (mod [dim, 1, F]) against tokens x [dim, F * P].
++    __STATIC_INLINE__ bool is_frame_modulation(ggml_tensor* x, ggml_tensor* mod) {
++        return mod != nullptr && x != nullptr && mod->ne[1] == 1 && mod->ne[2] > 1 && mod->ne[3] == 1 &&
++               mod->ne[2] != x->ne[1] && x->ne[2] == 1 && x->ne[3] == 1 && x->ne[1] % mod->ne[2] == 0;
++    }
++
++    __STATIC_INLINE__ ggml_tensor* frame_view(ggml_context* ctx, ggml_tensor* x, int64_t frames) {
++        if (!ggml_is_contiguous(x)) {
++            x = ggml_cont(ctx, x);
++        }
++        return ggml_reshape_3d(ctx, x, x->ne[0], x->ne[1] / frames, frames);
++    }
++
+     __STATIC_INLINE__ ggml_tensor* align_token_modulation(ggml_context* ctx,
+                                                           ggml_tensor* x,
+                                                           ggml_tensor* mod) {
+@@ -138,6 +151,16 @@ namespace LTXV {
+                                             ggml_tensor* x,
+                                             ggml_tensor* shift,
+                                             ggml_tensor* scale) {
++        if (is_frame_modulation(x, scale)) {
++            // Valight i2v: one modulation row per latent frame, broadcast over that frame's tokens.
++            auto c   = ctx->ggml_ctx;
++            auto x3  = frame_view(c, x, scale->ne[2]);
++            auto out = ggml_add(c, x3, ggml_mul(c, x3, ggml_cont(c, scale)));
++            if (shift != nullptr) {
++                out = ggml_add(c, out, ggml_cont(c, shift));
++            }
++            return ggml_reshape_2d(c, out, x->ne[0], x->ne[1]);
++        }
+         shift = align_token_modulation(ctx->ggml_ctx, x, shift);
+         scale = align_token_modulation(ctx->ggml_ctx, x, scale);
+         return ggml_ext_modulate(ctx, x, shift, scale);
+@@ -146,6 +169,10 @@ namespace LTXV {
+     __STATIC_INLINE__ ggml_tensor* apply_gate(ggml_context* ctx,
+                                               ggml_tensor* x,
+                                               ggml_tensor* gate) {
++        if (is_frame_modulation(x, gate)) {
++            auto out = ggml_mul(ctx, frame_view(ctx, x, gate->ne[2]), ggml_cont(ctx, gate));
++            return ggml_reshape_2d(ctx, out, x->ne[0], x->ne[1]);
++        }
+         gate = align_token_modulation(ctx, x, gate);
+         return ggml_mul(ctx, x, gate);
+     }
+@@ -998,7 +1025,7 @@ namespace LTXV {
+             // Per-token timestep projections can be too large to keep live across
+             // the whole graph under the offload budget.
+             auto retain_timestep = [&](ggml_tensor* value, const char* name) {
+-                if (value != nullptr && value->ne[1] == 1) {
++                if (value != nullptr && value->ne[1] <= 256) {
+                     mark_prelude(value, name);
+                 }
+             };

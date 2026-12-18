@@ -58,6 +58,8 @@ Smaller MoE (OLMoE-1B-7B, one card): prompts +21 %, chat +8 %, 16 chats at once 
 
 (The flow stages alone run 1.5-1.9x faster, 1.8-2.2x with q4_K files; the mesh export at the end is untouched. Results are equivalent but not bit-identical, and q4_K changes them more: see the benchmarks page.)
 
+**And video with sound:** LTX-2.5 22B (text-to-video and image-to-video, with audio) runs on six RX 470s at about 140 W for the whole rig. A 5 s clip at 768x512 went from 22 min to about 6 min with resident models, a draft-and-upscale pass and decoding in a second process. Stock image-to-video needs ~70 GB per card at that size; `sdcpp_patch/ltx_i2v_frame_timesteps.patch` (53 lines, any GPU) brings it back to normal. Recipe and numbers: [docs/LTX_VIDEO.md](docs/LTX_VIDEO.md).
+
 Full tables, caveats and the 3060 comparison: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 **Where it does not help:** prompt reading is still about 6-8x slower than an RTX 3060 (Polaris has no tensor cores and no fp16 maths), and 8 GB per card limits single-card models to about 8B. Bigger models split across cards the usual llama.cpp way.
@@ -133,6 +135,7 @@ Keep the model loaded (`sd-server`, not one `sd-cli` run per image), otherwise l
 - Skip `--vae-tiling` up to ~1 Mpx if it fits. When you do tile (SDXL at 1024 px, several images per run), add `--vae-tile-size 640 --vae-tile-overlap 0.25`: the default (256 px tiles, half overlap) decodes every pixel about 4 times.
 - For Anima / Qwen-Image / Wan, apply `sdcpp_patch/apply_wan_vae_slice.py`, which makes VAE decode on single images ~2.3x faster on any GPU.
 - On hosts with little RAM, apply `sdcpp_patch/apply_stream_load.py` too: models load in 64 MB pieces instead of whole tensors.
+- For LTX-2.5 image-to-video on 8-12 GB cards, apply `sdcpp_patch/ltx_i2v_frame_timesteps.patch` (`git apply`). See [docs/LTX_VIDEO.md](docs/LTX_VIDEO.md).
 
 ### trellis.cpp (image to 3D)
 

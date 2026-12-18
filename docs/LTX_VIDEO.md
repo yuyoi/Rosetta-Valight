@@ -3,6 +3,10 @@
 Text-to-video and **image-to-video**, with audio, from LTX-2.5 22B (distilled) on six 8 GB RX 470 mining cards,
 using stable-diffusion.cpp's DGL scripts (`sd-cli -M dgl`) plus Valight. The whole rig draws about 140 W.
 
+<img src="img/ltx_i2v_husk.gif" width="280" alt="LTX-2.5 image-to-video on six RX 470s">
+
+*One drawing in, 5 s of video out (6 steps, the GIF drops the sound and every other frame).*
+
 ## The image-to-video fix (`sdcpp_patch/ltx_i2v_frame_timesteps.patch`)
 
 Stock image-to-video pins frame 0 with a `denoise_mask`. That gives every *token* its own timestep, so the

@@ -2,7 +2,7 @@
 
 *RX 470 / RX470 · RX 480 / RX480 · RX 570 / RX570 · RX 580 / RX580 · AMD Polaris (gfx803, GCN 4) · llama.cpp Vulkan backend · Mesa RADV · local LLM, stable-diffusion.cpp, image to 3D, LTX video*
 
-<p align="center"><img src="docs/img/ltx_i2v_husk.gif" width="280" alt="A robot drawing brought to life: LTX-2.5 image-to-video on six RX 470s"><br><sub>Image-to-video from one of our drawings: LTX-2.5 on six RX 470 mining cards, 768x512, 5 s with sound (<a href="docs/LTX_VIDEO.md">how</a>)</sub></p>
+<p align="center"><img src="docs/img/ltx_i2v_husk.gif" width="280" alt="A robot drawing brought to life: LTX-2.5 image-to-video on six RX 470s"><br><sub>Image-to-video from one of our drawings: LTX-2.5 on six RX 470 mining cards, 512x768, 5 s with sound (<a href="docs/LTX_VIDEO.md">how</a>)</sub></p>
 
 **Valight** makes llama.cpp run much faster on **RX 470 / 480 / 570 / 580 (Polaris)** cards, the 8 GB mining cards that fill second-hand markets for next to nothing. It's a set of Vulkan compute kernels and a small hook into llama.cpp's Vulkan backend. Same model files and same answers, just more tokens per second.
 
